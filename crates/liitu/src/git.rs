@@ -137,13 +137,33 @@ pub fn diff_text(root: &Path, path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Yksi muutoslohko: uudet rivit `new_start..new_start+new_len` (0-pohjainen) korvasivat
-/// HEADin rivit `old`.
+/// Yksi muutoslohko: nykyiset rivit `new_start..new_start+new_len` (0-pohjainen) korvasivat
+/// HEADin rivit `old`. `new_len == 0`: pelkkä poisto kohdasta `new_start`.
+/// `old` sisältää rivinvaihdot, jotta lohkon voi palauttaa tarkasti.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hunk {
     pub new_start: usize,
     pub new_len: usize,
     pub old: Vec<String>,
+}
+
+impl Hunk {
+    /// Rivi, jolla lohkon merkki näkyy (poistolle seuraava rivi, tiedoston lopussa viimeinen).
+    pub fn anchor(&self, line_count: usize) -> usize {
+        self.new_start.min(line_count.saturating_sub(1))
+    }
+
+    pub fn contains(&self, line: usize, line_count: usize) -> bool {
+        if self.new_len == 0 {
+            line == self.anchor(line_count)
+        } else {
+            line >= self.new_start && line < self.new_start + self.new_len
+        }
+    }
+
+    pub fn old_text(&self) -> String {
+        self.old.concat()
+    }
 }
 
 /// Nykyinen haara `.git/HEAD`-tiedostosta (tukee myös worktree-`.git`-tiedostoa).
@@ -259,7 +279,7 @@ pub fn parse_porcelain(s: &str) -> Blame {
 pub fn line_status(head: Option<&str>, current: &str) -> (Vec<LineStatus>, Vec<Hunk>) {
     let n = current.split('\n').count();
     let Some(head) = head else {
-        let hunks = vec![Hunk { new_start: 0, new_len: n, old: Vec::new() }];
+        let hunks = vec![Hunk { new_start: 0, new_len: current.lines().count(), old: Vec::new() }];
         return (vec![LineStatus::Added; n], hunks);
     };
     let mut status = vec![LineStatus::Unchanged; n];
@@ -282,14 +302,8 @@ pub fn line_status(head: Option<&str>, current: &str) -> (Vec<LineStatus>, Vec<H
                 }
             }
         }
-        let old_text = old_lines
-            .get(old.clone())
-            .unwrap_or(&[])
-            .iter()
-            .map(|l| l.trim_end_matches('\n').to_string())
-            .collect();
-        let start = if new.is_empty() { new.start.min(n - 1) } else { new.start };
-        hunks.push(Hunk { new_start: start, new_len: new.len().max(1), old: old_text });
+        let old_text = old_lines.get(old.clone()).unwrap_or(&[]).iter().map(|l| l.to_string()).collect();
+        hunks.push(Hunk { new_start: new.start, new_len: new.len(), old: old_text });
     }
     (status, hunks)
 }
@@ -317,14 +331,36 @@ mod tests {
         let head = "a\nb\nc\nd\n";
         let cur = "a\nB\nc\nnew\nd\n";
         let (s, hunks) = line_status(Some(head), cur);
-        assert_eq!(hunks[0].old, vec!["b".to_string()]);
+        assert_eq!(hunks[0].old, vec!["b\n".to_string()]);
         assert_eq!(s[0], LineStatus::Unchanged);
         assert_eq!(s[1], LineStatus::Modified);
         assert_eq!(s[3], LineStatus::Added);
         let (s, hunks) = line_status(Some(head), "a\nd\n");
         assert_eq!(s[1], LineStatus::DeletedAbove);
-        assert_eq!(hunks[0].old, vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(hunks[0].old, vec!["b\n".to_string(), "c\n".to_string()]);
+        assert_eq!((hunks[0].new_start, hunks[0].new_len), (1, 0));
+        assert!(hunks[0].contains(1, 3));
         assert!(line_status(None, "x\ny").0.iter().all(|s| *s == LineStatus::Added));
+    }
+
+    /// Lohkojen palautus käänteisessä järjestyksessä tuottaa HEAD-version takaisin.
+    #[test]
+    fn reverting_all_hunks_restores_head() {
+        let cases = [
+            ("a\nb\nc\n", "a\nX\nc\nY\n"),
+            ("a\nb\nc\n", "c\n"),
+            ("a\nb", "a\nb\nc"),
+            ("a\nb\n", "a\n"),
+            ("", "uusi\n"),
+        ];
+        for (head, cur) in cases {
+            let (_, hunks) = line_status(Some(head), cur);
+            let mut lines: Vec<String> = cur.split_inclusive('\n').map(String::from).collect();
+            for h in hunks.iter().rev() {
+                lines.splice(h.new_start..h.new_start + h.new_len, h.old.iter().cloned());
+            }
+            assert_eq!(lines.concat(), head, "head={head:?} cur={cur:?}");
+        }
     }
 
     #[test]

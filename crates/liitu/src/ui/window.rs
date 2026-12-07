@@ -55,8 +55,10 @@ impl Win {
         view_section.append(Some("Esikatselu (md/html)"), Some("win.preview"));
         view_section.append(Some("Näytä/piilota tiedostopuu"), Some("win.toggle-sidebar"));
         view_section.append(Some("Näytä/piilota minikartta"), Some("win.toggle-minimap"));
-        view_section.append(Some("Näytä commitoimattomat muutokset"), Some("win.show-diff"));
+        view_section.append(Some("Vaihda: tiedosto / diff"), Some("win.show-diff"));
         view_section.append(Some("Näytä muutos kursorin rivillä"), Some("win.peek-change"));
+        view_section.append(Some("Seuraava muutos"), Some("win.next-change"));
+        view_section.append(Some("Edellinen muutos"), Some("win.prev-change"));
         view_section.append(Some("Vaihda blame-tila"), Some("win.cycle-blame"));
         view_section.append(Some("Tyhjennä korostukset"), Some("win.clear-highlights"));
         menu.append_section(None, &view_section);
@@ -115,12 +117,17 @@ impl Win {
 
         let win_cell: Rc<RefCell<Weak<Win>>> = Rc::new(RefCell::new(Weak::new()));
         let sidebar = root.as_ref().map(|r| {
-            let (wc, wc2) = (win_cell.clone(), win_cell.clone());
+            let (wc, wc2, wc3) = (win_cell.clone(), win_cell.clone(), win_cell.clone());
             super::tree::build(
                 r,
                 Rc::new(move |p: PathBuf| {
                     if let Some(w) = wc.borrow().upgrade() {
                         w.open_from_tree(p);
+                    }
+                }),
+                Rc::new(move |p: PathBuf| {
+                    if let Some(w) = wc3.borrow().upgrade() {
+                        w.open_at_first_change(p);
                     }
                 }),
                 Rc::new(move |p: PathBuf| {
@@ -408,14 +415,24 @@ impl Win {
                 sb.widget.set_visible(!sb.widget.is_visible());
             }
         });
+        // Ctrl+Alt+D vaihtaa näkymää: tiedosto ↔ sen diff
         self.add_action("show-diff", |w| {
             let Some(t) = w.current_tab() else { return };
-            let target = t.diff_of.borrow().clone().or_else(|| t.path.borrow().clone());
-            match target {
+            let diff_of = t.diff_of.borrow().clone();
+            if let Some(p) = diff_of {
+                if p.exists() {
+                    w.open_at_first_change(p);
+                }
+                return;
+            }
+            let path = t.path.borrow().clone();
+            match path {
                 Some(p) => w.show_diff(p),
                 None => w.show_status("Tiedostoa ei ole tallennettu"),
             }
         });
+        self.add_action("next-change", |w| w.goto_change(true));
+        self.add_action("prev-change", |w| w.goto_change(false));
         self.add_action("peek-change", |w| {
             if let Some(t) = w.current_tab() {
                 if !t.peek_change_at_cursor() {
@@ -451,6 +468,26 @@ impl Win {
             palette: app.as_ref().map(|a| a.palette).unwrap_or(&super::theme::LIITUTAULU),
             blame_mode: app.as_ref().map(|a| a.blame_mode.get()).unwrap_or_default(),
             minimap: self.minimap.get(),
+        }
+    }
+
+    fn goto_change(&self, forward: bool) {
+        let Some(t) = self.current_tab() else { return };
+        if t.diff_of.borrow().is_some() {
+            return;
+        }
+        if !t.goto_change(forward) {
+            self.show_status("Ei commitoimattomia muutoksia");
+        }
+    }
+
+    /// Avaa tiedoston sellaisenaan ja vie kursorin ensimmäiseen muutokseen.
+    pub fn open_at_first_change(self: &Rc<Self>, path: PathBuf) {
+        let Some(app) = self.app.upgrade() else { return };
+        match app.open_path(path, None, None, None) {
+            Ok((_, Some(tab))) => tab.jump_to_first_change(),
+            Ok(_) => {}
+            Err(e) => self.show_status(&e),
         }
     }
 
@@ -771,7 +808,9 @@ impl Win {
         if let Some(r) = &self.root {
             parts.push(r.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()));
         }
-        parts.push("liitu".into());
+        if parts.last().map(String::as_str) != Some("liitu") {
+            parts.push("liitu".into());
+        }
         self.window.set_title(Some(&parts.join(" — ")));
     }
 

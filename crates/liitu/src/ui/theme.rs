@@ -280,6 +280,13 @@ window.liitu list.liitu-changes {{ background: transparent; color: @fg; }}
 window.liitu list.liitu-changes > row {{ padding: 3px 10px; margin: 0 6px; border-radius: 5px; min-height: 22px; }}
 window.liitu list.liitu-changes > row:hover {{ background: alpha(@fg, 0.05); }}
 window.liitu .liitu-change-dir {{ color: @faint; font-size: 0.85em; }}
+window.liitu button.liitu-diff-button {{
+  color: @dim; min-height: 18px; min-width: 18px; padding: 0 4px; opacity: 0;
+  background: none; border: none; box-shadow: none;
+}}
+window.liitu list.liitu-changes > row:hover button.liitu-diff-button {{ opacity: 1; }}
+window.liitu button.liitu-diff-button:hover {{ color: @fg; background: alpha(@fg, 0.1); }}
+popover .liitu-hunk-buttons {{ border-top: 1px solid alpha(currentColor, 0.15); padding-top: 4px; }}
 popover label.liitu-hunk {{ font-family: {font_family}; font-size: {font_size}pt; padding: 4px 6px; }}
 
 /* Tilarivi */

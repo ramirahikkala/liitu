@@ -283,10 +283,6 @@ impl DiffRenderer {
         *self.imp().on_activate.borrow_mut() = Some(Box::new(f));
     }
 
-    pub fn imp_status(&self, line: usize) -> LineStatus {
-        self.imp().status.borrow().get(line).copied().unwrap_or_default()
-    }
-
     pub fn set_status(&self, status: Vec<LineStatus>) {
         *self.imp().status.borrow_mut() = status;
         gtk::prelude::WidgetExt::queue_draw(self);

@@ -59,6 +59,7 @@ struct State {
     changes_section: gtk::Box,
     changes_title: gtk::Label,
     changes_list: gtk::ListBox,
+    on_open_change: Rc<dyn Fn(PathBuf)>,
     on_diff: Rc<dyn Fn(PathBuf)>,
     refreshing: std::cell::Cell<bool>,
 }
@@ -129,13 +130,23 @@ impl State {
                 .ellipsize(gtk::pango::EllipsizeMode::Start)
                 .css_classes(["liitu-change-dir"])
                 .build();
+            // ±-nappi avaa diffin; näkyy, kun hiiri on rivin päällä
+            let diff_btn = gtk::Button::builder()
+                .label("±")
+                .tooltip_text("Näytä diff")
+                .css_classes(["flat", "liitu-diff-button"])
+                .build();
+            let on_diff = self.on_diff.clone();
+            let p = path.clone();
+            diff_btn.connect_clicked(move |_| on_diff(p.clone()));
             let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             b.append(&name_l);
             b.append(&dir_l);
+            b.append(&diff_btn);
             b.append(&badge);
             let row = gtk::ListBoxRow::builder()
                 .child(&b)
-                .tooltip_text(format!("{} ({}) – näytä muutokset", rel.display(), st.label()))
+                .tooltip_text(format!("{} ({}) – avaa ensimmäisen muutoksen kohdalta", rel.display(), st.label()))
                 .build();
             // Polku talteen rivin nimeen, jotta aktivointi löytää sen
             row.set_widget_name(&path.to_string_lossy());
@@ -168,7 +179,12 @@ impl Sidebar {
     }
 }
 
-pub fn build(root: &Path, on_open: Rc<dyn Fn(PathBuf)>, on_diff: Rc<dyn Fn(PathBuf)>) -> Sidebar {
+pub fn build(
+    root: &Path,
+    on_open: Rc<dyn Fn(PathBuf)>,
+    on_open_change: Rc<dyn Fn(PathBuf)>,
+    on_diff: Rc<dyn Fn(PathBuf)>,
+) -> Sidebar {
     let changes_title = gtk::Label::builder().xalign(0.0).css_classes(["liitu-tree-title"]).build();
     let changes_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -196,13 +212,20 @@ pub fn build(root: &Path, on_open: Rc<dyn Fn(PathBuf)>, on_diff: Rc<dyn Fn(PathB
         changes_section: changes_section.clone(),
         changes_title,
         changes_list: changes_list.clone(),
+        on_open_change,
         on_diff,
         refreshing: std::cell::Cell::new(false),
     });
     let st = Rc::downgrade(&state);
     changes_list.connect_row_activated(move |_, row| {
         if let Some(st) = st.upgrade() {
-            (st.on_diff)(PathBuf::from(row.widget_name().as_str()));
+            let path = PathBuf::from(row.widget_name().as_str());
+            // Poistettua tiedostoa ei voi avata: näytetään diff
+            if path.exists() {
+                (st.on_open_change)(path);
+            } else {
+                (st.on_diff)(path);
+            }
         }
     });
 

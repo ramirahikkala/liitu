@@ -14,12 +14,14 @@ tiedostoja, korostaa koodialueita ja lukea, mitä käyttäjä on valinnut.
   näkyvän alueen. Klikkaa tai vedä siirtyäksesi.
 - **Git-muutokset rivinumeroiden vieressä:** vihreä = uusi rivi, keltainen = muutettu,
   punainen viiva = rivejä poistettu. Päivittyy kirjoittaessa (verrataan HEADiin).
-  Klikkaa palkkia (tai Ctrl+Alt+C) → näet, mitä riveillä oli ennen.
+  Klikkaa palkkia (tai Ctrl+Alt+C) → näet, mitä riveillä oli ennen, ja voit palauttaa
+  lohkon HEADin mukaiseksi (Ctrl+Z kumoaa). F8 / Shift+F8 siirtyy muutoksesta toiseen.
 - **Blame:** himmeästi rivin perässä tekijä, aika ja viimeisen commitin otsikko.
   Oletuksena kursorin rivillä; Ctrl+Alt+B vaihtaa: kaikki rivit / pois / nykyinen.
 - **Muutetut tiedostot:** sivupalkin MUUTOKSET-lista, puussa värit ja M/U/A/D-merkit
   (kansioissa piste), välilehden nimi keltaisena, jos tiedostossa on commitoimatonta.
-  Muutoslistan klikkaus tai Ctrl+Alt+D avaa tiedoston diffin omaan välilehteen.
+  Muutoslistan klikkaus avaa tiedoston sellaisenaan ensimmäisen muutoksen kohdalta;
+  rivin ±-nappi avaa diffin omaan välilehteen. Ctrl+Alt+D vaihtaa tiedosto ↔ diff.
 - **Esikatselu:** markdown natiivisti viereen, HTML omaan ikkunaan.
 
 | Paperi + blame kaikilla riveillä | Commitoimattomat muutokset |
@@ -48,8 +50,9 @@ Editori sammuu, kun viimeinen ikkuna suljetaan. Loki: `$XDG_RUNTIME_DIR/liitu/li
 | Ctrl+F, Enter, Shift+Enter | etsi, seuraava, edellinen |
 | Ctrl+Shift+V | esikatselu: markdown viereen, HTML omaan ikkunaan |
 | Ctrl+B / Ctrl+Shift+M | tiedostopuu / minikartta näkyviin tai piiloon |
-| Ctrl+Alt+D | tiedoston commitoimattomat muutokset (diff) |
+| Ctrl+Alt+D | vaihda: tiedosto ↔ sen commitoimattomat muutokset (diff) |
 | Ctrl+Alt+C | muutos kursorin rivillä (sama kuin muutospalkin klikkaus) |
+| F8 / Shift+F8 | seuraava / edellinen muutos |
 | Ctrl+Alt+B | blame: nykyinen rivi → kaikki rivit → pois |
 | Ctrl+PgUp / Ctrl+PgDn | edellinen / seuraava välilehti |
 | Esc (editorissa) | poista korostukset |

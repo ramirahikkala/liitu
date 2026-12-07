@@ -399,6 +399,8 @@ pub fn run_server(started: Instant) -> ExitCode {
             ("win.toggle-minimap", &["<Control><Shift>m"]),
             ("win.show-diff", &["<Control><Alt>d"]),
             ("win.peek-change", &["<Control><Alt>c"]),
+            ("win.next-change", &["F8"]),
+            ("win.prev-change", &["<Shift>F8"]),
             ("app.quit", &["<Control>q"]),
         ];
         for (action, keys) in accels {

@@ -65,6 +65,7 @@ pub struct Tab {
     palette: &'static Palette,
     /// Diff-välilehti: näytettävä nimi ja tiedosto, jonka muutoksia se näyttää.
     pub diff_of: RefCell<Option<PathBuf>>,
+    pending_first_change: Cell<bool>,
     git: RefCell<GitState>,
     diff_timer: RefCell<Option<glib::SourceId>>,
     blame_timer: RefCell<Option<glib::SourceId>>,
@@ -216,6 +217,7 @@ impl Tab {
             hunks: RefCell::new(Vec::new()),
             palette: opts.palette,
             diff_of: RefCell::new(None),
+            pending_first_change: Cell::new(false),
             git: RefCell::new(GitState::default()),
             diff_timer: RefCell::new(None),
             blame_timer: RefCell::new(None),
@@ -360,6 +362,10 @@ impl Tab {
         let changed = !hunks.is_empty();
         self.diff.set_status(status);
         *self.hunks.borrow_mut() = hunks;
+        if self.pending_first_change.replace(false) {
+            self.buffer.place_cursor(&self.buffer.start_iter());
+            self.goto_change(true);
+        }
         // Välilehden nimi värjätään, jos tiedostossa on commitoimattomia muutoksia
         if changed {
             self.label.add_css_class("liitu-tab-changed");
@@ -368,33 +374,43 @@ impl Tab {
         }
     }
 
-    /// Ponnahdusikkuna: muutoslohkon vanha sisältö (HEAD) klikatun rivin kohdalla.
-    fn show_hunk_popover(&self, line: u32, area: gtk::gdk::Rectangle) {
-        let line = line as usize;
-        let hunks = self.hunks.borrow();
-        let Some(h) = hunks.iter().find(|h| line >= h.new_start && line < h.new_start + h.new_len) else {
-            return;
-        };
+    fn hunk_index_at(&self, line: usize) -> Option<usize> {
+        let n = self.line_count() as usize;
+        self.hunks.borrow().iter().position(|h| h.contains(line, n))
+    }
+
+    /// Ponnahdusikkuna: muutoslohkon vanha sisältö (HEAD) klikatun rivin kohdalla
+    /// ja napit lohkon palauttamiseen ja muutoksesta toiseen siirtymiseen.
+    fn show_hunk_popover(self: &Rc<Self>, line: u32, area: gtk::gdk::Rectangle) {
+        let Some(idx) = self.hunk_index_at(line as usize) else { return };
+        let h = self.hunks.borrow()[idx].clone();
         let p = self.palette;
         let esc = |s: &str| glib::markup_escape_text(s).to_string();
         let mut markup = String::new();
-        let (first, last) = (h.new_start + 1, h.new_start + h.new_len);
-        let range = if first == last { format!("rivi {first}") } else { format!("rivit {first}–{last}") };
+        let range = match h.new_len {
+            0 => String::new(),
+            1 => format!(" (rivi {})", h.new_start + 1),
+            n => format!(" (rivit {}–{})", h.new_start + 1, h.new_start + n),
+        };
         if h.old.is_empty() {
-            markup.push_str(&format!("<span foreground=\"{}\">Uutta: {range}</span>", p.git_added));
+            markup.push_str(&format!(
+                "<span foreground=\"{}\">Uutta{range} – ei ollut HEADissa</span>",
+                p.git_added
+            ));
         } else {
-            let what = if self.diff_status_at(line) == git::LineStatus::DeletedAbove {
-                "Poistettu tämän rivin yläpuolelta"
-            } else {
-                "Ennen muutosta"
-            };
-            markup.push_str(&format!("<span foreground=\"{}\">{what} ({range}):</span>\n", p.dim));
+            let what = if h.new_len == 0 { "Poistettu tästä kohdasta" } else { "Ennen muutosta" };
+            markup.push_str(&format!("<span foreground=\"{}\">{what}{range}:</span>\n", p.dim));
             const MAX: usize = 40;
             for l in h.old.iter().take(MAX) {
+                let l = l.trim_end_matches('\n');
                 markup.push_str(&format!("<span foreground=\"{}\">- {}</span>\n", p.git_deleted, esc(l)));
             }
             if h.old.len() > MAX {
-                markup.push_str(&format!("<span foreground=\"{}\">… {} riviä lisää</span>", p.dim, h.old.len() - MAX));
+                markup.push_str(&format!(
+                    "<span foreground=\"{}\">… {} riviä lisää</span>",
+                    p.dim,
+                    h.old.len() - MAX
+                ));
             }
         }
         let label = gtk::Label::builder()
@@ -411,8 +427,28 @@ impl Tab {
             .max_content_height(500)
             .max_content_width(900)
             .build();
+        let revert = gtk::Button::with_label("Palauta tämä muutos");
+        revert.set_tooltip_text(Some("Palauttaa rivit HEADin mukaisiksi (Ctrl+Z kumoaa)"));
+        let prev = gtk::Button::with_label("↑ Edellinen");
+        prev.set_tooltip_text(Some("Edellinen muutos (Shift+F8)"));
+        let next = gtk::Button::with_label("Seuraava ↓");
+        next.set_tooltip_text(Some("Seuraava muutos (F8)"));
+        for b in [&revert, &prev, &next] {
+            b.add_css_class("flat");
+        }
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        buttons.add_css_class("liitu-hunk-buttons");
+        buttons.append(&revert);
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        buttons.append(&spacer);
+        buttons.append(&prev);
+        buttons.append(&next);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.append(&scroller);
+        content.append(&buttons);
         let popover = gtk::Popover::builder()
-            .child(&scroller)
+            .child(&content)
             .position(gtk::PositionType::Right)
             .has_arrow(true)
             .build();
@@ -422,15 +458,90 @@ impl Tab {
             let p = p.clone();
             glib::idle_add_local_once(move || p.unparent());
         });
+        let (weak, pop) = (Rc::downgrade(self), popover.downgrade());
+        revert.connect_clicked(move |_| {
+            if let Some(p) = pop.upgrade() {
+                p.popdown();
+            }
+            if let Some(t) = weak.upgrade() {
+                t.revert_hunk(&h);
+            }
+        });
+        for (button, forward) in [(&prev, false), (&next, true)] {
+            let (weak, pop) = (Rc::downgrade(self), popover.downgrade());
+            button.connect_clicked(move |_| {
+                if let Some(p) = pop.upgrade() {
+                    p.popdown();
+                }
+                if let Some(t) = weak.upgrade() {
+                    if t.goto_change(forward) {
+                        // Avaa seuraavan lohkon ikkuna, kun vieritys on asettunut
+                        let t2 = t.clone();
+                        glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                            t2.peek_change_at_cursor();
+                        });
+                    }
+                }
+            });
+        }
         popover.popup();
     }
 
+    /// Korvaa lohkon nykyiset rivit HEADin riveillä (yksi kumottava toiminto).
+    fn revert_hunk(&self, h: &git::Hunk) {
+        let lines = self.buffer.line_count() as usize;
+        let at = |line: usize| {
+            if line >= lines {
+                self.buffer.end_iter()
+            } else {
+                self.buffer.iter_at_line(line as i32).unwrap_or_else(|| self.buffer.end_iter())
+            }
+        };
+        let mut start = at(h.new_start);
+        let mut end = at(h.new_start + h.new_len);
+        self.buffer.begin_user_action();
+        self.buffer.delete(&mut start, &mut end);
+        self.buffer.insert(&mut start, &h.old_text());
+        self.buffer.end_user_action();
+        let line = h.new_start.min(self.buffer.line_count().max(1) as usize - 1) as i32;
+        if let Some(it) = self.buffer.iter_at_line(line) {
+            self.buffer.place_cursor(&it);
+        }
+        self.view.grab_focus();
+    }
+
+    /// Siirtää kursorin seuraavaan/edelliseen muutokseen (kiertää ympäri). false = ei muutoksia.
+    pub fn goto_change(&self, forward: bool) -> bool {
+        let n = self.line_count() as usize;
+        let cursor = self.cursor_line() as usize - 1;
+        let anchors: Vec<usize> = self.hunks.borrow().iter().map(|h| h.anchor(n)).collect();
+        let (Some(&first), Some(&last)) = (anchors.first(), anchors.last()) else {
+            return false;
+        };
+        let target = if forward {
+            anchors.iter().copied().find(|&a| a > cursor).unwrap_or(first)
+        } else {
+            anchors.iter().rev().copied().find(|&a| a < cursor).unwrap_or(last)
+        };
+        self.goto(target as u32 + 1, None);
+        true
+    }
+
+    /// Hyppää ensimmäiseen muutokseen heti, kun muutokset on laskettu.
+    pub fn jump_to_first_change(&self) {
+        if self.git.borrow().head_loaded {
+            self.buffer.place_cursor(&self.buffer.start_iter());
+            self.goto_change(true);
+        } else {
+            self.pending_first_change.set(true);
+        }
+    }
+
     /// Sama ponnahdusikkuna näppäimistöltä: kursorin rivin muutos. false = rivillä ei muutosta.
-    pub fn peek_change_at_cursor(&self) -> bool {
+    pub fn peek_change_at_cursor(self: &Rc<Self>) -> bool {
         let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let line = iter.line() as usize;
-        let in_hunk = self.hunks.borrow().iter().any(|h| line >= h.new_start && line < h.new_start + h.new_len);
-        if !in_hunk {
+        if self.hunk_index_at(line).is_none() {
             return false;
         }
         let (y, h) = self.view.line_yrange(&iter);
@@ -443,10 +554,6 @@ impl Tab {
         let area = gtk::gdk::Rectangle::new(0, point, self.diff.width().max(1), h.max(1));
         self.show_hunk_popover(line as u32, area);
         true
-    }
-
-    fn diff_status_at(&self, line: usize) -> git::LineStatus {
-        self.diff.imp_status(line)
     }
 
     fn schedule_git_update(self: &Rc<Self>) {
