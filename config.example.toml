@@ -1,0 +1,15 @@
+# ~/.config/liitu/config.toml
+
+# "dark" | "light" | "auto" (auto: GTK-teeman nimen / GTK_THEME:n perusteella)
+theme = "dark"
+font_size = 11
+
+# Yksi merkintä per kontti. Editori luo socketin hakemistoon
+# socket_dir/liitu.sock; devenv liittää hakemiston konttiin polkuun /run/liitu.
+[[remote]]
+name = "devenv"
+# oletus: ~/.local/state/liitu/remote/<name>
+# socket_dir = "~/.local/state/liitu/remote/devenv"
+mounts = [
+  { container = "/workspace", host = "~/devenv/workspace" },
+]

@@ -1,0 +1,429 @@
+//! Editoriprosessi (`liitu --server`): GTK-sovellus + socket-kuuntelijat.
+
+mod tab;
+mod tree;
+mod window;
+
+use gtk::prelude::*;
+use gtk::{gio, glib};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::config::Config;
+use crate::paths::Origin;
+use crate::protocol::{Request, Response};
+use crate::server::{self, BindError, Incoming};
+use tab::Tab;
+use window::Win;
+
+/// Valinnan teksti rajataan get_staten vastauksessa.
+const MAX_SELECTION_CHARS: usize = 20_000;
+
+pub struct App {
+    pub gtk_app: gtk::Application,
+    windows: RefCell<Vec<Rc<Win>>>,
+    pub scheme: RefCell<Option<sourceview5::StyleScheme>>,
+    config: Config,
+    hold: RefCell<Option<gio::ApplicationHoldGuard>>,
+    started: Instant,
+}
+
+impl App {
+    fn find_win(&self, w: &gtk::Window) -> Option<Rc<Win>> {
+        self.windows.borrow().iter().find(|x| x.window.upcast_ref::<gtk::Window>() == w).cloned()
+    }
+
+    fn active_win(&self) -> Option<Rc<Win>> {
+        self.gtk_app
+            .active_window()
+            .and_then(|w| self.find_win(&w))
+            .or_else(|| self.windows.borrow().last().cloned())
+    }
+
+    pub fn new_window(self: &Rc<Self>, root: Option<PathBuf>) -> Rc<Win> {
+        let win = Win::new(self, root);
+        self.windows.borrow_mut().push(win.clone());
+        if self.windows.borrow().len() == 1 {
+            self.on_first_window(&win);
+        }
+        win.window.present();
+        // Ensimmäinen ikkuna pitää sovelluksen elossa; hold-varausta ei enää tarvita.
+        self.hold.borrow_mut().take();
+        win
+    }
+
+    pub fn remove_window(&self, win: &Win) {
+        self.windows.borrow_mut().retain(|w| !std::ptr::eq(w.as_ref(), win));
+    }
+
+    fn find_tab(&self, path: &Path) -> Option<(Rc<Win>, Rc<Tab>)> {
+        self.windows
+            .borrow()
+            .iter()
+            .find_map(|w| w.find_tab(path).map(|t| (w.clone(), t)))
+    }
+
+    /// Avaa kansion (ikkuna) tai tiedoston (välilehti sopivimpaan ikkunaan).
+    pub fn open_path(
+        self: &Rc<Self>,
+        path: PathBuf,
+        line: Option<u32>,
+        end_line: Option<u32>,
+        guard: Option<Vec<PathBuf>>,
+    ) -> Result<(Rc<Win>, Option<Rc<Tab>>), String> {
+        if path.is_dir() {
+            let existing = self.windows.borrow().iter().find(|w| w.root.as_deref() == Some(&path)).cloned();
+            let win = existing.unwrap_or_else(|| self.new_window(Some(path)));
+            win.window.present();
+            return Ok((win, None));
+        }
+        let (win, tab) = match self.find_tab(&path) {
+            Some((w, t)) => {
+                w.focus_tab(&t);
+                (w, t)
+            }
+            None => {
+                // Ikkuna, jonka juurikansion alla tiedosto on; muuten aktiivinen; muuten uusi.
+                let by_root = self
+                    .windows
+                    .borrow()
+                    .iter()
+                    .filter(|w| w.root.as_ref().is_some_and(|r| path.starts_with(r)))
+                    .max_by_key(|w| w.root.as_ref().map(|r| r.components().count()))
+                    .cloned();
+                let win = by_root
+                    .or_else(|| self.active_win())
+                    .unwrap_or_else(|| self.new_window(None));
+                let tab = win.open_file(path, guard)?;
+                (win, tab)
+            }
+        };
+        if let Some(l) = line {
+            tab.goto(l, end_line);
+        }
+        win.window.present();
+        Ok((win, Some(tab)))
+    }
+
+    fn handle(self: &Rc<Self>, origin: &Origin, req: Request) -> Result<Value, String> {
+        match req {
+            Request::Ping {} => Ok(json!("pong")),
+            Request::NewWindow {} => {
+                let win = self.new_window(None);
+                WidgetExt::activate_action(&win.window, "win.new-tab", None).ok();
+                Ok(json!({}))
+            }
+            Request::Open { path, line, end_line } => {
+                let real = origin.resolve(&path)?;
+                self.open_path(real.clone(), line, end_line, origin.guard())?;
+                Ok(json!({ "path": origin.to_origin(&real) }))
+            }
+            Request::Highlight { path, start_line, end_line, note } => {
+                let real = origin.resolve(&path)?;
+                if real.is_dir() {
+                    return Err(format!("{path} on hakemisto"));
+                }
+                let (_, tab) = self.open_path(real, None, None, origin.guard())?;
+                let tab = tab.expect("tiedostolle palautetaan välilehti");
+                tab.add_highlight(start_line, end_line, note.as_deref())?;
+                Ok(json!({ "line_count": tab.line_count() }))
+            }
+            Request::ClearHighlights { path } => {
+                let target = path.map(|p| origin.resolve(&p)).transpose()?;
+                for w in self.windows.borrow().iter() {
+                    for t in w.tabs() {
+                        let path = t.path.borrow().clone();
+                        let visible = path.as_deref().is_some_and(|p| origin.allows(p));
+                        let matches = match &target {
+                            Some(tp) => path.as_deref() == Some(tp.as_path()),
+                            None => visible,
+                        };
+                        if matches {
+                            t.clear_highlights();
+                        }
+                    }
+                }
+                Ok(json!({}))
+            }
+            Request::GetState {} => Ok(self.state(origin)),
+        }
+    }
+
+    /// Editorin tila lähteen näkökulmasta: kontille näytetään vain sen omat tiedostot.
+    fn state(&self, origin: &Origin) -> Value {
+        let active_win = self.active_win();
+        let mut windows = Vec::new();
+        let mut active_file = Value::Null;
+        for w in self.windows.borrow().iter() {
+            let is_active_win = active_win.as_ref().is_some_and(|a| Rc::ptr_eq(a, w));
+            let current = w.current_tab();
+            let mut files = Vec::new();
+            for t in w.tabs() {
+                let Some(p) = t.path.borrow().clone() else { continue };
+                let Some(shown) = origin.to_origin(&p) else { continue };
+                let is_current = current.as_ref().is_some_and(|c| Rc::ptr_eq(c, &t));
+                files.push(json!({
+                    "path": shown,
+                    "dirty": t.buffer.is_modified(),
+                    "active": is_current,
+                    "highlights": t.highlights(),
+                }));
+                if is_active_win && is_current {
+                    let selection = t.selection().map(|(s, e, text)| {
+                        let truncated = text.chars().count() > MAX_SELECTION_CHARS;
+                        let text: String = text.chars().take(MAX_SELECTION_CHARS).collect();
+                        json!({"start_line": s, "end_line": e, "text": text, "truncated": truncated})
+                    });
+                    active_file = json!({
+                        "path": shown,
+                        "cursor_line": t.cursor_line(),
+                        "line_count": t.line_count(),
+                        "dirty": t.buffer.is_modified(),
+                        "selection": selection,
+                    });
+                }
+            }
+            let root = w.root.as_deref().and_then(|r| origin.to_origin(r));
+            if files.is_empty() && root.is_none() {
+                continue;
+            }
+            windows.push(json!({ "root": root, "active": is_active_win, "files": files }));
+        }
+        json!({ "windows": windows, "active_file": active_file })
+    }
+
+    fn on_first_window(&self, win: &Rc<Win>) {
+        if std::env::var_os("LIITU_TIMING").is_some() {
+            let started = self.started;
+            win.window.connect_map(move |w| {
+                if let Some(clock) = w.frame_clock() {
+                    let id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::new(RefCell::new(None));
+                    let id2 = id.clone();
+                    let handler = clock.connect_after_paint(move |c| {
+                        eprintln!("liitu: ensimmäinen ruutu {} ms käynnistyksestä", started.elapsed().as_millis());
+                        if let Some(h) = id2.borrow_mut().take() {
+                            c.disconnect(h);
+                        }
+                    });
+                    *id.borrow_mut() = Some(handler);
+                }
+            });
+        }
+        // Kehityskäyttöön: kuvakaappaus ikkunasta (LIITU_SCREENSHOT=/polku.png)
+        if let Some(out) = std::env::var_os("LIITU_SCREENSHOT") {
+            let w = win.window.clone();
+            let delay = std::env::var("LIITU_SCREENSHOT_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(1200);
+            // LIITU_SCREENSHOT_ACTION=win.preview: aja toiminto ennen kuvaa
+            if let Ok(action) = std::env::var("LIITU_SCREENSHOT_ACTION") {
+                let w2 = w.clone();
+                glib::timeout_add_local_once(Duration::from_millis(delay / 2), move || {
+                    WidgetExt::activate_action(&w2, &action, None).ok();
+                });
+            }
+            glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+                if let Err(e) = screenshot(&w, Path::new(&out)) {
+                    eprintln!("liitu: kuvakaappaus epäonnistui: {e}");
+                }
+            });
+        }
+    }
+}
+
+fn screenshot(window: &gtk::ApplicationWindow, out: &Path) -> Result<(), String> {
+    let child = window.child().ok_or("ikkunalla ei ole sisältöä")?;
+    let paintable = gtk::WidgetPaintable::new(Some(&child));
+    let (w, h) = (child.width() as f64, child.height() as f64);
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, w, h);
+    let node = snapshot.to_node().ok_or("tyhjä ikkuna")?;
+    let renderer = window.renderer().ok_or("ei rendereriä")?;
+    let texture = renderer.render_texture(&node, None);
+    texture.save_to_png(out).map_err(|e| e.to_string())
+}
+
+fn pick_scheme(config: &Config) -> Option<sourceview5::StyleScheme> {
+    let settings = gtk::Settings::default()?;
+    let dark = match config.theme.as_deref() {
+        Some("dark") => true,
+        Some("light") => false,
+        _ => {
+            settings.is_gtk_application_prefer_dark_theme()
+                || settings.gtk_theme_name().is_some_and(|n| n.to_lowercase().contains("dark"))
+                || std::env::var("GTK_THEME").is_ok_and(|t| t.to_lowercase().contains("dark"))
+        }
+    };
+    if dark {
+        settings.set_gtk_application_prefer_dark_theme(true);
+    }
+    let sm = sourceview5::StyleSchemeManager::default();
+    let names: &[&str] = if dark { &["Adwaita-dark", "oblivion", "classic-dark"] } else { &["Adwaita", "classic"] };
+    names.iter().find_map(|n| sm.scheme(n))
+}
+
+fn load_css(config: &Config) {
+    let size = config.font_size.unwrap_or(11.0).clamp(6.0, 48.0);
+    let css = format!(
+        "textview.liitu-editor {{ font-family: monospace; font-size: {size}pt; }}
+         textview.liitu-preview {{ font-size: {size}pt; }}
+         .liitu-note {{ padding: 6px 10px; background: alpha(#ffbe00, 0.22); }}
+         .liitu-status {{ padding: 4px 10px; }}
+         .liitu-tree-title {{ padding: 8px 10px 4px 10px; font-weight: bold; }}
+         button.liitu-tab-close {{ min-width: 18px; min-height: 18px; padding: 0 4px; }}"
+    );
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&css);
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+pub fn run_server(started: Instant) -> ExitCode {
+    let config = Config::load().unwrap_or_else(|e| {
+        eprintln!("liitu: asetukset: {e}");
+        Config::default()
+    });
+
+    // SIGTERM/SIGINT/SIGHUP estetään kaikista säikeistä (asetetaan ennen säikeiden
+    // luontia, jotta ne perivät maskin) ja käsitellään yhdessä säikeessä.
+    let signals = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+
+    // Socketit sidotaan ennen GTK:n alustusta: odottava asiakas pääsee jonoon heti.
+    let (tx, rx) = async_channel::unbounded::<Incoming>();
+    let local = crate::client::local_socket_path();
+    match server::bind(&local, true) {
+        Ok(l) => server::serve(l, Arc::new(Origin::Local), tx.clone()),
+        Err(BindError::AlreadyRunning) => return ExitCode::SUCCESS,
+        Err(BindError::Io(e)) => {
+            eprintln!("liitu: {}: {e}", local.display());
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut socket_paths = vec![local];
+    for remote in &config.remote {
+        let origin = match remote.origin() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("liitu: {e}");
+                continue;
+            }
+        };
+        let path = remote.socket_dir().join("liitu.sock");
+        match server::bind(&path, false) {
+            Ok(l) => {
+                server::serve(l, Arc::new(origin), tx.clone());
+                socket_paths.push(path);
+            }
+            Err(BindError::AlreadyRunning) => eprintln!("liitu: {} on jo käytössä", path.display()),
+            Err(BindError::Io(e)) => eprintln!("liitu: {}: {e}", path.display()),
+        }
+    }
+    drop(tx);
+
+    // Signaalin tullessa: poista socketit ja lopeta.
+    let paths = socket_paths.clone();
+    std::thread::spawn(move || {
+        let mut sig = 0;
+        unsafe { libc::sigwait(&signals, &mut sig) };
+        server::cleanup(&paths);
+        std::process::exit(128 + sig);
+    });
+
+    let gtk_app = gtk::Application::builder()
+        .application_id("io.github.liitu")
+        // Ei D-Bus-uniikkiutta: oma socket hoitaa sen, ja se toimii myös konttien yli.
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let app_cell: Rc<RefCell<Option<Rc<App>>>> = Rc::new(RefCell::new(None));
+    let cell = app_cell.clone();
+    let rx_cell = RefCell::new(Some(rx));
+    gtk_app.connect_startup(move |gapp| {
+        let app = Rc::new(App {
+            gtk_app: gapp.clone(),
+            windows: RefCell::new(Vec::new()),
+            scheme: RefCell::new(None),
+            config: Config::load().unwrap_or_default(),
+            hold: RefCell::new(Some(gapp.hold())),
+            started,
+        });
+        load_css(&app.config);
+        *app.scheme.borrow_mut() = pick_scheme(&app.config);
+
+        let accels: &[(&str, &[&str])] = &[
+            ("win.new-tab", &["<Control>n"]),
+            ("win.open", &["<Control>o"]),
+            ("win.open-folder", &["<Control><Shift>o"]),
+            ("win.save", &["<Control>s"]),
+            ("win.save-as", &["<Control><Shift>s"]),
+            ("win.close-tab", &["<Control>w"]),
+            ("win.find", &["<Control>f"]),
+            ("win.preview", &["<Control><Shift>v"]),
+            ("win.toggle-sidebar", &["<Control>b"]),
+            ("win.clear-highlights", &["<Control><Shift>Escape"]),
+            ("app.quit", &["<Control>q"]),
+        ];
+        for (action, keys) in accels {
+            gapp.set_accels_for_action(action, keys);
+        }
+        let quit = gio::SimpleAction::new("quit", None);
+        let weak = Rc::downgrade(&app);
+        quit.connect_activate(move |_, _| {
+            if let Some(app) = weak.upgrade() {
+                let windows = app.windows.borrow().clone();
+                for w in windows {
+                    w.window.close();
+                }
+            }
+        });
+        gapp.add_action(&quit);
+
+        // Pyynnöt socketeista pääsäikeelle
+        if let Some(rx) = rx_cell.borrow_mut().take() {
+            let weak = Rc::downgrade(&app);
+            glib::spawn_future_local(async move {
+                while let Ok(inc) = rx.recv().await {
+                    let Some(app) = weak.upgrade() else { break };
+                    let resp = match app.handle(&inc.origin, inc.req) {
+                        Ok(v) => Response::ok(v),
+                        Err(e) => Response::err(e),
+                    };
+                    let _ = inc.reply.send(resp);
+                }
+            });
+        }
+
+        // Jos pyyntöä ei tule (esim. asiakas kuoli), älä jää taustalle.
+        let weak = Rc::downgrade(&app);
+        glib::timeout_add_local_once(Duration::from_secs(10), move || {
+            if let Some(app) = weak.upgrade() {
+                app.hold.borrow_mut().take();
+            }
+        });
+        *cell.borrow_mut() = Some(app);
+    });
+    gtk_app.connect_activate(|_| {});
+    let paths = socket_paths.clone();
+    gtk_app.connect_shutdown(move |_| server::cleanup(&paths));
+
+    let code = gtk_app.run_with_args::<&str>(&[]);
+    server::cleanup(&socket_paths);
+    drop(app_cell);
+    if code == glib::ExitCode::SUCCESS { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
