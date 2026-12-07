@@ -235,12 +235,15 @@ impl App {
         if let Some(out) = std::env::var_os("LIITU_SCREENSHOT") {
             let w = win.window.clone();
             let delay = std::env::var("LIITU_SCREENSHOT_DELAY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(1200);
-            // LIITU_SCREENSHOT_ACTION=win.preview: aja toiminto ennen kuvaa
-            if let Ok(action) = std::env::var("LIITU_SCREENSHOT_ACTION") {
-                let w2 = w.clone();
-                glib::timeout_add_local_once(Duration::from_millis(delay / 2), move || {
-                    WidgetExt::activate_action(&w2, &action, None).ok();
-                });
+            // LIITU_SCREENSHOT_ACTION=win.preview[,win.x...]: aja toiminnot ennen kuvaa
+            if let Ok(actions) = std::env::var("LIITU_SCREENSHOT_ACTION") {
+                for (i, action) in actions.split(',').map(str::to_owned).enumerate() {
+                    let w2 = w.clone();
+                    let at = delay / 2 + 200 * i as u64;
+                    glib::timeout_add_local_once(Duration::from_millis(at), move || {
+                        WidgetExt::activate_action(&w2, &action, None).ok();
+                    });
+                }
             }
             glib::timeout_add_local_once(Duration::from_millis(delay), move || {
                 if let Err(e) = screenshot(&w, Path::new(&out)) {
@@ -252,11 +255,19 @@ impl App {
 }
 
 fn screenshot(window: &gtk::ApplicationWindow, out: &Path) -> Result<(), String> {
+    // Otsikkopalkki ja sisältö erikseen (koko ikkunan paintable on tyhjä), päällekkäin
     let child = window.child().ok_or("ikkunalla ei ole sisältöä")?;
-    let paintable = gtk::WidgetPaintable::new(Some(&child));
-    let (w, h) = (child.width() as f64, child.height() as f64);
+    let parts: Vec<gtk::Widget> = window.titlebar().into_iter().chain(std::iter::once(child)).collect();
     let snapshot = gtk::Snapshot::new();
-    paintable.snapshot(&snapshot, w, h);
+    let mut y = 0.0f32;
+    for w in &parts {
+        let (width, height) = (w.width() as f64, w.height() as f64);
+        snapshot.save();
+        snapshot.translate(&gtk::graphene::Point::new(0.0, y));
+        gtk::WidgetPaintable::new(Some(w)).snapshot(&snapshot, width, height);
+        snapshot.restore();
+        y += height as f32;
+    }
     let node = snapshot.to_node().ok_or("tyhjä ikkuna")?;
     let renderer = window.renderer().ok_or("ei rendereriä")?;
     let texture = renderer.render_texture(&node, None);
@@ -279,6 +290,11 @@ fn pick_palette(config: &Config) -> &'static Palette {
 fn apply_theme(config: &Config, palette: &Palette) -> Option<sourceview5::StyleScheme> {
     if let Some(settings) = gtk::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(palette.dark);
+        // Ilman D-Busia (esim. kontissa) GTK ei saa työpöydän nappiasetusta ja näyttää
+        // pelkän sulkemisnapin. Hostilla työpöydän asetus pysyy voimassa.
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+            settings.set_gtk_decoration_layout(Some("menu:minimize,maximize,close"));
+        }
     }
     let size = config.font_size.unwrap_or(11.0).clamp(6.0, 48.0);
     let family = config.font_family.clone().unwrap_or_else(|| "monospace".into());

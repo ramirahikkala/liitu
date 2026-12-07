@@ -66,6 +66,10 @@ pub struct Tab {
     /// Diff-välilehti: näytettävä nimi ja tiedosto, jonka muutoksia se näyttää.
     pub diff_of: RefCell<Option<PathBuf>>,
     pending_first_change: Cell<bool>,
+    /// Avoin muutosikkuna: (popover, lohkon alkurivi, hover-tilassa avattu)
+    popover: RefCell<Option<(gtk::Popover, usize, bool)>>,
+    hover_timer: RefCell<Option<glib::SourceId>>,
+    close_timer: RefCell<Option<glib::SourceId>>,
     git: RefCell<GitState>,
     diff_timer: RefCell<Option<glib::SourceId>>,
     blame_timer: RefCell<Option<glib::SourceId>>,
@@ -218,6 +222,9 @@ impl Tab {
             palette: opts.palette,
             diff_of: RefCell::new(None),
             pending_first_change: Cell::new(false),
+            popover: RefCell::new(None),
+            hover_timer: RefCell::new(None),
+            close_timer: RefCell::new(None),
             git: RefCell::new(GitState::default()),
             diff_timer: RefCell::new(None),
             blame_timer: RefCell::new(None),
@@ -227,9 +234,29 @@ impl Tab {
         let weak = Rc::downgrade(&tab);
         tab.diff.connect_activate_line(move |line, area| {
             if let Some(t) = weak.upgrade() {
-                t.show_hunk_popover(line, area);
+                t.show_hunk_popover(line, area, false);
             }
         });
+
+        // Hover muutospalkin päällä avaa muutosikkunan ilman klikkausta
+        let gutter: gtk::Widget = ViewExt::gutter(&tab.view, gtk::TextWindowType::Left).upcast();
+        let motion = gtk::EventControllerMotion::new();
+        let (weak, g) = (Rc::downgrade(&tab), gutter.downgrade());
+        motion.connect_motion(move |_, x, y| {
+            if let (Some(t), Some(g)) = (weak.upgrade(), g.upgrade()) {
+                t.on_gutter_motion(&g, x, y);
+            }
+        });
+        let weak = Rc::downgrade(&tab);
+        motion.connect_leave(move |_| {
+            if let Some(t) = weak.upgrade() {
+                if let Some(id) = t.hover_timer.borrow_mut().take() {
+                    id.remove();
+                }
+                t.schedule_popover_close();
+            }
+        });
+        gutter.add_controller(motion);
 
         // Git: muutosmerkit päivittyvät kirjoittaessa, blame hieman viiveellä
         let weak = Rc::downgrade(&tab);
@@ -381,9 +408,21 @@ impl Tab {
 
     /// Ponnahdusikkuna: muutoslohkon vanha sisältö (HEAD) klikatun rivin kohdalla
     /// ja napit lohkon palauttamiseen ja muutoksesta toiseen siirtymiseen.
-    fn show_hunk_popover(self: &Rc<Self>, line: u32, area: gtk::gdk::Rectangle) {
+    fn show_hunk_popover(self: &Rc<Self>, line: u32, area: gtk::gdk::Rectangle, hover: bool) {
         let Some(idx) = self.hunk_index_at(line as usize) else { return };
+        // Rivi näkymän ulkopuolella: ikkuna menisi väärään paikkaan (esim. ruudun kulmaan)
+        if area.y() + area.height() < 0 || area.y() > self.diff.height() {
+            return;
+        }
         let h = self.hunks.borrow()[idx].clone();
+        // Vain yksi muutosikkuna kerrallaan
+        // Lainaus vapautettava ennen popdownia: se laukaisee closed-käsittelijän,
+        // joka lainaa samaa RefCelliä.
+        let old = self.popover.borrow_mut().take();
+        if let Some((old, _, _)) = old {
+            old.popdown();
+        }
+        self.cancel_popover_close();
         let p = self.palette;
         let esc = |s: &str| glib::markup_escape_text(s).to_string();
         let mut markup = String::new();
@@ -451,13 +490,66 @@ impl Tab {
             .child(&content)
             .position(gtk::PositionType::Right)
             .has_arrow(true)
+            // Hover-ikkuna ei kaappaa fokusta eikä klikkauksia: editori pysyy käytettävänä
+            .autohide(!hover)
             .build();
         popover.set_parent(&self.diff);
         popover.set_pointing_to(Some(&area));
-        popover.connect_closed(|p| {
+        let weak = Rc::downgrade(self);
+        popover.connect_closed(move |p| {
+            if let Some(t) = weak.upgrade() {
+                let mut slot = t.popover.borrow_mut();
+                if slot.as_ref().is_some_and(|(cur, _, _)| cur == p) {
+                    slot.take();
+                }
+            }
             let p = p.clone();
             glib::idle_add_local_once(move || p.unparent());
         });
+        if hover {
+            // Pysyy auki, kun hiiri on ikkunan päällä (napit käytettävissä)
+            let motion = gtk::EventControllerMotion::new();
+            let weak = Rc::downgrade(self);
+            motion.connect_enter(move |_, _, _| {
+                if let Some(t) = weak.upgrade() {
+                    t.cancel_popover_close();
+                }
+            });
+            let weak = Rc::downgrade(self);
+            motion.connect_leave(move |_| {
+                if let Some(t) = weak.upgrade() {
+                    t.schedule_popover_close();
+                }
+            });
+            popover.add_controller(motion);
+        }
+        *self.popover.borrow_mut() = Some((popover.clone(), h.new_start, hover));
+
+        // Ikkuna seuraa riviä vieritettäessä; rivin poistuessa näkyvistä ikkuna sulkeutuu
+        let anchor_line = (line as i32).min(self.buffer.line_count() - 1);
+        let mark = self.buffer.iter_at_line(anchor_line).map(|it| self.buffer.create_mark(None, &it, true));
+        if let (Some(adj), Some(mark)) = (self.view.vadjustment(), mark) {
+            let (weak, pop, m) = (Rc::downgrade(self), popover.downgrade(), mark.clone());
+            let handler = adj.connect_value_changed(move |_| {
+                let (Some(t), Some(p)) = (weak.upgrade(), pop.upgrade()) else { return };
+                let area = t.marker_area(&t.buffer.iter_at_mark(&m));
+                if area.y() + area.height() < 0 || area.y() > t.diff.height() {
+                    p.popdown();
+                } else {
+                    p.set_pointing_to(Some(&area));
+                }
+            });
+            let handler = RefCell::new(Some(handler));
+            let buffer = self.buffer.clone();
+            popover.connect_closed(move |_| {
+                if let Some(h) = handler.borrow_mut().take() {
+                    adj.disconnect(h);
+                }
+                if !mark.is_deleted() {
+                    buffer.delete_mark(&mark);
+                }
+            });
+        }
         let (weak, pop) = (Rc::downgrade(self), popover.downgrade());
         revert.connect_clicked(move |_| {
             if let Some(p) = pop.upgrade() {
@@ -475,16 +567,125 @@ impl Tab {
                 }
                 if let Some(t) = weak.upgrade() {
                     if t.goto_change(forward) {
-                        // Avaa seuraavan lohkon ikkuna, kun vieritys on asettunut
-                        let t2 = t.clone();
-                        glib::timeout_add_local_once(Duration::from_millis(80), move || {
-                            t2.peek_change_at_cursor();
-                        });
+                        t.peek_when_visible(hover);
                     }
                 }
             });
         }
         popover.popup();
+    }
+
+    /// Avaa kursorin rivin muutosikkunan vasta, kun vieritys on vienyt rivin näkyviin.
+    /// GtkTextView vierittää seuraavissa ruuduissa, joten sijainti lasketaan vasta silloin.
+    fn peek_when_visible(self: &Rc<Self>, hover: bool) {
+        let weak = Rc::downgrade(self);
+        let frames = Cell::new(0u32);
+        let stable = Cell::new(0u32);
+        let last_y = Cell::new(i32::MIN);
+        self.view.add_tick_callback(move |view, _| {
+            let Some(t) = weak.upgrade() else { return glib::ControlFlow::Break };
+            frames.set(frames.get() + 1);
+            let iter = t.buffer.iter_at_mark(&t.buffer.get_insert());
+            let (y, h) = view.line_yrange(&iter);
+            let r = view.visible_rect();
+            let visible = y >= r.y() && y + h <= r.y() + r.height();
+            // Rivin paikka näkymässä: vieritys tapahtuu useassa vaiheessa (ensin arvio,
+            // sitten tarkka asettelu), joten odotetaan, että paikka pysyy samana.
+            let screen_y = y - r.y();
+            if screen_y == last_y.get() {
+                stable.set(stable.get() + 1);
+            } else {
+                stable.set(0);
+                last_y.set(screen_y);
+            }
+            if visible && stable.get() >= 3 {
+                t.peek_change_at_cursor(hover);
+                return glib::ControlFlow::Break;
+            }
+            if frames.get() > 120 {
+                return glib::ControlFlow::Break; // ~2 s: luovuta
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    /// Muutospalkin alue (renderöijän koordinaateissa) rivin kohdalla.
+    fn marker_area(&self, iter: &gtk::TextIter) -> gtk::gdk::Rectangle {
+        let (y, h) = self.view.line_yrange(iter);
+        let (_, wy) = self.view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
+        let point = self
+            .view
+            .compute_point(&self.diff, &gtk::graphene::Point::new(0.0, wy as f32))
+            .map(|p| p.y() as i32)
+            .unwrap_or(wy);
+        gtk::gdk::Rectangle::new(0, point, self.diff.width().max(1), h.max(1))
+    }
+
+    /// Hiiren liike gutterissa: muutospalkin päällä viipyminen avaa muutosikkunan.
+    fn on_gutter_motion(self: &Rc<Self>, gutter: &gtk::Widget, x: f64, y: f64) {
+        let pt = gtk::graphene::Point::new(x as f32, y as f32);
+        let over_marker = gutter
+            .compute_point(&self.diff, &pt)
+            .is_some_and(|p| p.x() >= -2.0 && p.x() <= self.diff.width() as f32 + 2.0);
+        let line = gutter.compute_point(&self.view, &pt).map(|p| {
+            let (_, by) = self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, 0, p.y() as i32);
+            self.view.line_at_y(by).0
+        });
+        let hunk = match (over_marker, &line) {
+            (true, Some(iter)) => self.hunk_index_at(iter.line() as usize).map(|i| self.hunks.borrow()[i].new_start),
+            _ => None,
+        };
+        let Some(start) = hunk else {
+            if let Some(id) = self.hover_timer.borrow_mut().take() {
+                id.remove();
+            }
+            self.schedule_popover_close();
+            return;
+        };
+        if self.popover.borrow().as_ref().is_some_and(|(_, s, _)| *s == start) {
+            self.cancel_popover_close();
+            return;
+        }
+        if let Some(id) = self.hover_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let iter = line.expect("hunk vaatii rivin");
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
+            if let Some(t) = weak.upgrade() {
+                t.hover_timer.borrow_mut().take();
+                let area = t.marker_area(&iter);
+                t.show_hunk_popover(iter.line() as u32, area, true);
+            }
+        });
+        *self.hover_timer.borrow_mut() = Some(id);
+    }
+
+    fn cancel_popover_close(&self) {
+        if let Some(id) = self.close_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// Sulkee hover-ikkunan pienen viiveen jälkeen (ehtii siirtää hiiren ikkunaan).
+    fn schedule_popover_close(self: &Rc<Self>) {
+        let is_hover = self.popover.borrow().as_ref().is_some_and(|(_, _, hover)| *hover);
+        if !is_hover || self.close_timer.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(300), move || {
+            if let Some(t) = weak.upgrade() {
+                t.close_timer.borrow_mut().take();
+                let current = t.popover.borrow_mut().take();
+                match current {
+                    Some((p, _, true)) => p.popdown(),
+                    // Klikkauksella avattu ikkuna jää auki
+                    other => *t.popover.borrow_mut() = other,
+                }
+            }
+        });
+        *self.close_timer.borrow_mut() = Some(id);
     }
 
     /// Korvaa lohkon nykyiset rivit HEADin riveillä (yksi kumottava toiminto).
@@ -538,21 +739,13 @@ impl Tab {
     }
 
     /// Sama ponnahdusikkuna näppäimistöltä: kursorin rivin muutos. false = rivillä ei muutosta.
-    pub fn peek_change_at_cursor(self: &Rc<Self>) -> bool {
+    pub fn peek_change_at_cursor(self: &Rc<Self>, hover: bool) -> bool {
         let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        let line = iter.line() as usize;
-        if self.hunk_index_at(line).is_none() {
+        if self.hunk_index_at(iter.line() as usize).is_none() {
             return false;
         }
-        let (y, h) = self.view.line_yrange(&iter);
-        let (_, wy) = self.view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
-        let point = self
-            .view
-            .compute_point(&self.diff, &gtk::graphene::Point::new(0.0, wy as f32))
-            .map(|p| p.y() as i32)
-            .unwrap_or(wy);
-        let area = gtk::gdk::Rectangle::new(0, point, self.diff.width().max(1), h.max(1));
-        self.show_hunk_popover(line as u32, area);
+        let area = self.marker_area(&iter);
+        self.show_hunk_popover(iter.line() as u32, area, hover);
         true
     }
 

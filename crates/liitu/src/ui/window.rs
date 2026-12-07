@@ -435,7 +435,7 @@ impl Win {
         self.add_action("prev-change", |w| w.goto_change(false));
         self.add_action("peek-change", |w| {
             if let Some(t) = w.current_tab() {
-                if !t.peek_change_at_cursor() {
+                if !t.peek_change_at_cursor(false) {
                     w.show_status("Tällä rivillä ei ole commitoimattomia muutoksia");
                 }
             }

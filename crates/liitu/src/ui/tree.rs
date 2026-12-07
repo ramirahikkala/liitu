@@ -279,6 +279,8 @@ pub fn build(
     });
 
     let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
+    // Yksi klikkaus avaa tiedoston / avaa tai sulkee kansion
+    list.set_single_click_activate(true);
     list.connect_activate(move |_, pos| {
         let Some(row) = selection.item(pos).and_downcast::<gtk::TreeListRow>() else { return };
         let Some(info) = row.item().and_downcast::<gio::FileInfo>() else { return };
