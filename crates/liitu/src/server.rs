@@ -79,10 +79,10 @@ fn handle_conn(
         }
         let too_long = buf.last() != Some(&b'\n') && n as u64 > MAX_LINE;
         let resp = if too_long {
-            Response::err("liian pitkä pyyntö")
+            Response::err(crate::tr!("liian pitkä pyyntö", "request too long"))
         } else {
             match serde_json::from_slice::<Request>(&buf) {
-                Err(e) => Response::err(format!("virheellinen pyyntö: {e}")),
+                Err(e) => Response::err(crate::tr!("virheellinen pyyntö: {e}", "invalid request: {e}")),
                 Ok(req) => match req.validate() {
                     Err(e) => Response::err(e),
                     Ok(()) => {
@@ -91,7 +91,7 @@ fn handle_conn(
                             return Ok(());
                         }
                         rx.recv_timeout(Duration::from_secs(30))
-                            .unwrap_or_else(|_| Response::err("editori ei vastannut"))
+                            .unwrap_or_else(|_| Response::err(crate::tr!("editori ei vastannut", "the editor did not respond")))
                     }
                 },
             }

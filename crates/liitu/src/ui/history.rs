@@ -58,10 +58,10 @@ pub fn build(root: &Path, palette: &'static Palette, on_commit: impl Fn(PathBuf,
         .collect();
 
     // Pull requestit
-    let pr_title = gtk::Label::builder().label("PULL REQUESTIT").xalign(0.0).css_classes(["liitu-tree-title"]).build();
+    let pr_title = gtk::Label::builder().label(crate::tr!("PULL REQUESTIT", "PULL REQUESTS")).xalign(0.0).css_classes(["liitu-tree-title"]).build();
     let refresh = gtk::Button::builder()
         .icon_name("view-refresh-symbolic")
-        .tooltip_text("Päivitä pull requestit")
+        .tooltip_text(crate::tr!("Päivitä pull requestit", "Refresh pull requests"))
         .css_classes(["flat", "liitu-section-button"])
         .build();
     let pr_list = gtk::ListBox::builder()
@@ -74,7 +74,7 @@ pub fn build(root: &Path, palette: &'static Palette, on_commit: impl Fn(PathBuf,
         .wrap(true)
         .selectable(true)
         .css_classes(["liitu-section-status"])
-        .label("Haetaan…")
+        .label(crate::tr!("Haetaan…", "Loading…"))
         .build();
     let pr_scroller = gtk::ScrolledWindow::builder()
         .child(&pr_list)
@@ -89,7 +89,7 @@ pub fn build(root: &Path, palette: &'static Palette, on_commit: impl Fn(PathBuf,
     pr_section.append(&pr_scroller);
 
     // Historia
-    let history_title = gtk::Label::builder().label("HISTORIA").xalign(0.0).css_classes(["liitu-tree-title"]).build();
+    let history_title = gtk::Label::builder().label(crate::tr!("HISTORIA", "HISTORY")).xalign(0.0).css_classes(["liitu-tree-title"]).build();
     let history_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .activate_on_single_click(true)
@@ -223,6 +223,8 @@ fn history_row(c: &LogCommit, g: GraphRow, width: usize, colors: Rc<(Vec<gdk::RG
             &gtk::Label::builder()
                 .label(&text)
                 .css_classes(["liitu-ref", class])
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(14)
                 .valign(gtk::Align::Center)
                 .build(),
         );
@@ -303,14 +305,14 @@ fn refresh_prs(s: &Rc<State>) {
     if s.pr_loading.replace(true) {
         return;
     }
-    s.pr_title.set_tooltip_text(Some("Haetaan…"));
+    s.pr_title.set_tooltip_text(Some(crate::tr!("Haetaan…", "Loading…").as_str()));
     let root = s.root.clone();
     let weak = Rc::downgrade(s);
     glib::spawn_future_local(async move {
         let res = gio::spawn_blocking(move || prs::fetch(&root)).await;
         let Some(s) = weak.upgrade() else { return };
         s.pr_loading.set(false);
-        let res = res.unwrap_or_else(|_| Err("haku kaatui".into()));
+        let res = res.unwrap_or_else(|_| Err(crate::tr!("haku kaatui", "fetch crashed")));
         set_prs(&s, res);
     });
 }
@@ -322,18 +324,19 @@ fn set_prs(s: &State, res: Result<(prs::Provider, Vec<Pr>), String>) {
     match res {
         Err(e) => {
             // Ei remotea / tuntematon palvelu: osio pois näkyvistä; pääsyongelma: ohje näkyviin
-            let hide = e.starts_with("Repolla ei ole remotea") || e.starts_with("Tuntematon palvelu");
+            let hide = e == crate::tr!("Repolla ei ole remotea", "The repository has no remote")
+                || e.starts_with(crate::trs!("Tuntematon palvelu", "Unknown service"));
             s.pr_section.set_visible(!hide);
-            s.pr_title.set_label("PULL REQUESTIT");
+            s.pr_title.set_label(crate::trs!("PULL REQUESTIT", "PULL REQUESTS"));
             s.pr_status.set_label(&e);
             s.pr_status.set_visible(true);
             s.pr_title.set_tooltip_text(Some(&e));
         }
         Ok((provider, list)) => {
             s.pr_section.set_visible(true);
-            s.pr_title.set_label(&format!("PULL REQUESTIT · {}", list.len()));
+            s.pr_title.set_label(&crate::tr!("PULL REQUESTIT · {}", "PULL REQUESTS · {}", list.len()));
             s.pr_title.set_tooltip_text(Some(provider.name()));
-            s.pr_status.set_label("Ei avoimia pull requesteja");
+            s.pr_status.set_label(crate::trs!("Ei avoimia pull requesteja", "No open pull requests"));
             s.pr_status.set_visible(list.is_empty());
             for pr in list {
                 s.pr_list.append(&pr_row(&pr));
@@ -354,7 +357,7 @@ fn pr_row(pr: &Pr) -> gtk::ListBoxRow {
     top.append(&num);
     top.append(&title);
     if pr.draft {
-        top.append(&gtk::Label::builder().label("luonnos").css_classes(["liitu-ref", "liitu-ref-remote"]).build());
+        top.append(&gtk::Label::builder().label(crate::tr!("luonnos", "draft")).css_classes(["liitu-ref", "liitu-ref-remote"]).build());
     }
     let meta = gtk::Label::builder()
         .label(format!("{} · {}", pr.branch, pr.author))
@@ -367,7 +370,7 @@ fn pr_row(pr: &Pr) -> gtk::ListBoxRow {
     b.append(&meta);
     let row = gtk::ListBoxRow::builder().child(&b).build();
     row.set_widget_name(&pr.url);
-    row.set_tooltip_text(Some(&format!("{}\n{}\nKlikkaa avataksesi selaimessa", pr.title, pr.url)));
+    row.set_tooltip_text(Some(&crate::tr!("{}\n{}\nKlikkaa avataksesi selaimessa", "{}\n{}\nClick to open in browser", pr.title, pr.url)));
     row
 }
 
@@ -379,11 +382,11 @@ fn short_time(t: i64) -> String {
         .unwrap_or(t);
     let d = (now - t).max(0);
     match d {
-        0..60 => "nyt".into(),
+        0..60 => crate::tr!("nyt", "now"),
         60..3600 => format!("{} min", d / 60),
         3600..86400 => format!("{} h", d / 3600),
-        86400..2_592_000 => format!("{} pv", d / 86400),
-        2_592_000..31_536_000 => format!("{} kk", d / 2_592_000),
-        _ => format!("{} v", d / 31_536_000),
+        86400..2_592_000 => crate::tr!("{} pv", "{} d", d / 86400),
+        2_592_000..31_536_000 => crate::tr!("{} kk", "{} mo", d / 2_592_000),
+        _ => crate::tr!("{} v", "{} y", d / 31_536_000),
     }
 }

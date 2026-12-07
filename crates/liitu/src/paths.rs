@@ -59,12 +59,12 @@ pub fn canonicalize_lenient(p: &Path) -> io::Result<PathBuf> {
             if p.symlink_metadata().is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "roikkuva symlinkki",
+                    crate::tr!("roikkuva symlinkki", "dangling symlink"),
                 ));
             }
             let parent = p.parent().ok_or(e)?;
             let name = p.file_name().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "polulla ei ole nimeä")
+                io::Error::new(io::ErrorKind::InvalidInput, crate::tr!("polulla ei ole nimeä", "path has no name"))
             })?;
             Ok(parent.canonicalize()?.join(name))
         }
@@ -76,7 +76,7 @@ impl Origin {
     /// Muuttaa pyynnön polun hostin kanoniseksi poluksi tai palauttaa virheen.
     pub fn resolve(&self, requested: &str) -> Result<PathBuf, String> {
         let norm = normalize_lexical(Path::new(requested))
-            .ok_or_else(|| format!("polun pitää olla absoluuttinen: {requested}"))?;
+            .ok_or_else(|| crate::tr!("polun pitää olla absoluuttinen: {requested}", "path must be absolute: {requested}"))?;
         match self {
             Origin::Local => canonicalize_lenient(&norm).map_err(|e| format!("{requested}: {e}")),
             Origin::Remote { mounts } => {
@@ -84,7 +84,7 @@ impl Origin {
                     .iter()
                     .filter(|m| norm.starts_with(&m.container))
                     .max_by_key(|m| m.container.components().count())
-                    .ok_or_else(|| format!("{requested}: ei jaetun hakemiston sisällä"))?;
+                    .ok_or_else(|| crate::tr!("{requested}: ei jaetun hakemiston sisällä", "{requested}: not inside a shared directory"))?;
                 let rest = norm.strip_prefix(&mount.container).expect("starts_with tarkistettu");
                 let mapped = mount.host.join(rest);
                 let real =
@@ -92,7 +92,7 @@ impl Origin {
                 if self.allows(&real) {
                     Ok(real)
                 } else {
-                    Err(format!("{requested}: osoittaa jaetun hakemiston ulkopuolelle"))
+                    Err(crate::tr!("{requested}: osoittaa jaetun hakemiston ulkopuolelle", "{requested}: points outside the shared directory"))
                 }
             }
         }

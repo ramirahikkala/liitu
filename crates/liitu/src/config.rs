@@ -33,6 +33,9 @@ pub struct Config {
     pub blame: Option<String>,
     #[serde(default)]
     pub minimap: Option<bool>,
+    /// "fi" | "en"; oletus järjestelmän kieli
+    #[serde(default)]
+    pub language: Option<String>,
     #[serde(default)]
     pub remote: Vec<RemoteConfig>,
 }
@@ -100,19 +103,19 @@ impl RemoteConfig {
         let valid_name = !self.name.is_empty()
             && self.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !valid_name {
-            return Err(format!("remote-nimi saa sisältää vain a-z, 0-9, - ja _: {:?}", self.name));
+            return Err(crate::tr!("remote-nimi saa sisältää vain a-z, 0-9, - ja _: {:?}", "remote name may only contain a-z, 0-9, - and _: {:?}", self.name));
         }
         let mut mounts = Vec::new();
         for m in &self.mounts {
             let container = crate::paths::normalize_lexical(Path::new(&m.container))
-                .ok_or_else(|| format!("{}: container-polun pitää olla absoluuttinen", self.name))?;
+                .ok_or_else(|| crate::tr!("{}: container-polun pitää olla absoluuttinen", "{}: container path must be absolute", self.name))?;
             match expand(&m.host).canonicalize() {
                 Ok(host) => mounts.push(Mount { container, host }),
                 Err(e) => eprintln!("liitu: remote {}: ohitetaan {}: {e}", self.name, m.host),
             }
         }
         if mounts.is_empty() {
-            return Err(format!("remote {}: ei yhtään käytettävää mountia", self.name));
+            return Err(crate::tr!("remote {}: ei yhtään käytettävää mountia", "remote {}: no usable mounts", self.name));
         }
         Ok(Origin::Remote { mounts })
     }

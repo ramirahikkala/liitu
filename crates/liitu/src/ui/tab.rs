@@ -178,7 +178,7 @@ impl Tab {
             .wrap(true)
             .selectable(true)
             .build();
-        let note_clear = gtk::Button::with_label("Tyhjennä (Esc)");
+        let note_clear = gtk::Button::with_label(crate::trs!("Tyhjennä (Esc)", "Clear (Esc)"));
         note_clear.add_css_class("flat");
         let note_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         note_box.add_css_class("liitu-note");
@@ -338,7 +338,7 @@ impl Tab {
     }
 
     pub fn set_diff_text(&self, diff: &str) {
-        let text = if diff.trim().is_empty() { "Ei commitoimattomia muutoksia." } else { diff };
+        let text = if diff.trim().is_empty() { crate::trs!("Ei commitoimattomia muutoksia.", "No uncommitted changes.") } else { diff };
         self.buffer.begin_irreversible_action();
         self.buffer.set_text(text);
         self.buffer.end_irreversible_action();
@@ -452,16 +452,16 @@ impl Tab {
         let mut markup = String::new();
         let range = match h.new_len {
             0 => String::new(),
-            1 => format!(" (rivi {})", h.new_start + 1),
-            n => format!(" (rivit {}–{})", h.new_start + 1, h.new_start + n),
+            1 => crate::tr!(" (rivi {})", " (line {})", h.new_start + 1),
+            n => crate::tr!(" (rivit {}–{})", " (lines {}–{})", h.new_start + 1, h.new_start + n),
         };
         if h.old.is_empty() {
-            markup.push_str(&format!(
-                "<span foreground=\"{}\">Uutta{range} – ei ollut HEADissa</span>",
+            markup.push_str(&crate::tr!(
+                "<span foreground=\"{}\">Uutta{range} – ei ollut HEADissa</span>", "<span foreground=\"{}\">New{range} – not in HEAD</span>",
                 p.git_added
             ));
         } else {
-            let what = if h.new_len == 0 { "Poistettu tästä kohdasta" } else { "Ennen muutosta" };
+            let what = if h.new_len == 0 { crate::tr!("Poistettu tästä kohdasta", "Removed here") } else { crate::tr!("Ennen muutosta", "Before the change") };
             markup.push_str(&format!("<span foreground=\"{}\">{what}{range}:</span>\n", p.dim));
             const MAX: usize = 40;
             for l in h.old.iter().take(MAX) {
@@ -469,8 +469,8 @@ impl Tab {
                 markup.push_str(&format!("<span foreground=\"{}\">- {}</span>\n", p.git_deleted, esc(l)));
             }
             if h.old.len() > MAX {
-                markup.push_str(&format!(
-                    "<span foreground=\"{}\">… {} riviä lisää</span>",
+                markup.push_str(&crate::tr!(
+                    "<span foreground=\"{}\">… {} riviä lisää</span>", "<span foreground=\"{}\">… {} more lines</span>",
                     p.dim,
                     h.old.len() - MAX
                 ));
@@ -490,12 +490,12 @@ impl Tab {
             .max_content_height(500)
             .max_content_width(900)
             .build();
-        let revert = gtk::Button::with_label("Palauta tämä muutos");
-        revert.set_tooltip_text(Some("Palauttaa rivit HEADin mukaisiksi (Ctrl+Z kumoaa)"));
-        let prev = gtk::Button::with_label("↑ Edellinen");
-        prev.set_tooltip_text(Some("Edellinen muutos (Shift+F8)"));
-        let next = gtk::Button::with_label("Seuraava ↓");
-        next.set_tooltip_text(Some("Seuraava muutos (F8)"));
+        let revert = gtk::Button::with_label(crate::trs!("Palauta tämä muutos", "Revert this change"));
+        revert.set_tooltip_text(Some(crate::tr!("Palauttaa rivit HEADin mukaisiksi (Ctrl+Z kumoaa)", "Restores the lines from HEAD (Ctrl+Z undoes)").as_str()));
+        let prev = gtk::Button::with_label(crate::trs!("↑ Edellinen", "↑ Previous"));
+        prev.set_tooltip_text(Some(crate::tr!("Edellinen muutos (Shift+F8)", "Previous change (Shift+F8)").as_str()));
+        let next = gtk::Button::with_label(crate::trs!("Seuraava ↓", "Next ↓"));
+        next.set_tooltip_text(Some(crate::tr!("Seuraava muutos (F8)", "Next change (F8)").as_str()));
         for b in [&revert, &prev, &next] {
             b.add_css_class("flat");
         }
@@ -825,7 +825,7 @@ impl Tab {
         }
         if let Some(p) = &*self.diff_of.borrow() {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            return format!("{name} (muutokset)");
+            return crate::tr!("{name} (muutokset)", "{name} (changes)");
         }
         match &*self.path.borrow() {
             Some(p) => p
@@ -833,9 +833,16 @@ impl Tab {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string()),
             None => match self.untitled_no.get() {
-                0 | 1 => "Nimetön".into(),
-                n => format!("Nimetön {n}"),
+                0 | 1 => crate::tr!("Nimetön", "Untitled"),
+                n => crate::tr!("Nimetön {n}", "Untitled {n}"),
             },
+        }
+    }
+
+    pub fn close_popover(&self) {
+        let p = self.popover.borrow_mut().take();
+        if let Some((p, _, _)) = p {
+            p.popdown();
         }
     }
 
@@ -905,7 +912,7 @@ impl Tab {
     pub fn add_highlight(&self, start: u32, end: u32, note: Option<&str>) -> Result<(), String> {
         let lines = self.line_count();
         if start > lines {
-            return Err(format!("tiedostossa on vain {lines} riviä"));
+            return Err(crate::tr!("tiedostossa on vain {lines} riviä", "the file has only {lines} lines"));
         }
         let end = end.min(lines).min(start + MAX_HL_LINES - 1);
         for l in start..=end {
@@ -914,7 +921,7 @@ impl Tab {
         let s = self.line_iter(start);
         self.highlights.borrow_mut().push((start, end));
 
-        let range = if start == end { format!("Rivi {start}") } else { format!("Rivit {start}–{end}") };
+        let range = if start == end { crate::tr!("Rivi {start}", "Line {start}") } else { crate::tr!("Rivit {start}–{end}", "Lines {start}–{end}") };
         let text = match note {
             Some(n) if !n.trim().is_empty() => format!("{range}: {}", n.trim()),
             _ => range,
@@ -956,13 +963,13 @@ impl Tab {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = self.path.borrow().clone().ok_or("tiedostolla ei ole nimeä")?;
+        let path = self.path.borrow().clone().ok_or(crate::tr!("tiedostolla ei ole nimeä", "the file has no name"))?;
         if let Some(roots) = &*self.guard.borrow() {
             // Kontista avattu: varmista, ettei polkua ole sittemmin vaihdettu symlinkiksi.
             let now = canonicalize_lenient(&path).map_err(|e| e.to_string())?;
             if now != path || !roots.iter().any(|r| now.starts_with(r)) {
-                return Err(format!(
-                    "{}: polku on muuttunut avaamisen jälkeen, tallennus estetty",
+                return Err(crate::tr!(
+                    "{}: polku on muuttunut avaamisen jälkeen, tallennus estetty", "{}: the path changed after opening, save blocked",
                     path.display()
                 ));
             }

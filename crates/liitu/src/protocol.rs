@@ -55,7 +55,7 @@ impl Request {
             Request::Open { path, line, end_line } => {
                 path_ok(path)?;
                 if *line == Some(0) || *end_line == Some(0) {
-                    return Err("rivinumerot alkavat ykkösestä".into());
+                    return Err(crate::tr!("rivinumerot alkavat ykkösestä", "line numbers start at 1"));
                 }
                 if let (Some(l), Some(e)) = (line, end_line) {
                     if e < l {
@@ -63,7 +63,7 @@ impl Request {
                     }
                 }
                 if end_line.is_some() && line.is_none() {
-                    return Err("end_line vaatii myös line-kentän".into());
+                    return Err(crate::tr!("end_line vaatii myös line-kentän", "end_line also requires line"));
                 }
                 Ok(())
             }
@@ -73,7 +73,7 @@ impl Request {
                     return Err("virheellinen rivialue".into());
                 }
                 if note.as_ref().is_some_and(|n| n.len() > MAX_NOTE) {
-                    return Err("liian pitkä huomautus".into());
+                    return Err(crate::tr!("liian pitkä huomautus", "note too long"));
                 }
                 Ok(())
             }

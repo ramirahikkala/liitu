@@ -115,14 +115,19 @@ impl State {
         }
         let shown: Vec<_> = entries.iter().filter(|(p, _)| p.starts_with(&self.root)).collect();
         self.changes_section.set_visible(!shown.is_empty());
-        self.changes_title.set_text(&format!("MUUTOKSET  {}", shown.len()));
+        self.changes_title.set_text(&crate::tr!("MUUTOKSET  {}", "CHANGES  {}", shown.len()));
         let base = self.repo.as_deref().unwrap_or(&self.root);
         for (path, st) in shown {
             let rel = path.strip_prefix(base).unwrap_or(path);
             let name = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let dir = rel.parent().map(|d| d.display().to_string()).unwrap_or_default();
             let badge = gtk::Label::builder().label(st.letter()).css_classes(["liitu-badge", st.css_class()]).build();
-            let name_l = gtk::Label::builder().label(&name).xalign(0.0).css_classes(["liitu-file", st.css_class()]).build();
+            let name_l = gtk::Label::builder()
+                .label(&name)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .css_classes(["liitu-file", st.css_class()])
+                .build();
             let dir_l = gtk::Label::builder()
                 .label(&dir)
                 .xalign(0.0)
@@ -133,7 +138,7 @@ impl State {
             // ±-nappi avaa diffin; näkyy, kun hiiri on rivin päällä
             let diff_btn = gtk::Button::builder()
                 .label("±")
-                .tooltip_text("Näytä diff")
+                .tooltip_text(crate::tr!("Näytä diff", "Show diff"))
                 .css_classes(["flat", "liitu-diff-button"])
                 .build();
             let on_diff = self.on_diff.clone();
@@ -146,7 +151,7 @@ impl State {
             b.append(&badge);
             let row = gtk::ListBoxRow::builder()
                 .child(&b)
-                .tooltip_text(format!("{} ({}) – avaa ensimmäisen muutoksen kohdalta", rel.display(), st.label()))
+                .tooltip_text(crate::tr!("{} ({}) – avaa ensimmäisen muutoksen kohdalta", "{} ({}) – opens at the first change", rel.display(), st.label()))
                 .build();
             // Polku talteen rivin nimeen, jotta aktivointi löytää sen
             row.set_widget_name(&path.to_string_lossy());

@@ -1,5 +1,8 @@
 # ~/.config/liitu/config.toml
 
+# Kieli / language: "fi" | "en" (oletus: järjestelmän kieli / default: system language)
+language = "fi"
+
 # "dark" (Liitutaulu) | "light" (Paperi) | "auto" (GTK-teeman mukaan)
 theme = "dark"
 font_size = 11
@@ -8,12 +11,13 @@ font_size = 11
 blame = "line"
 minimap = true
 
+# Kontit (valinnainen) / containers (optional).
 # Yksi merkintä per kontti. Editori luo socketin hakemistoon
 # socket_dir/liitu.sock; devenv liittää hakemiston konttiin polkuun /run/liitu.
-[[remote]]
-name = "devenv"
-# oletus: ~/.local/state/liitu/remote/<name>
-# socket_dir = "~/.local/state/liitu/remote/devenv"
-mounts = [
-  { container = "/workspace", host = "~/devenv/workspace" },
-]
+# [[remote]]
+# name = "devenv"
+# # oletus: ~/.local/state/liitu/remote/<name>
+# # socket_dir = "~/.local/state/liitu/remote/devenv"
+# mounts = [
+#   { container = "/workspace", host = "~/devenv/workspace" },
+# ]

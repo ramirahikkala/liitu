@@ -7,6 +7,7 @@ mod fuzzy;
 mod git;
 #[cfg(feature = "gui")]
 mod graph;
+mod i18n;
 #[cfg(feature = "gui")]
 mod markdown;
 mod mcp;
@@ -16,7 +17,11 @@ mod paths;
 mod prs;
 mod protocol;
 #[cfg(feature = "gui")]
+mod search;
+#[cfg(feature = "gui")]
 mod server;
+#[cfg(feature = "gui")]
+mod symbols;
 #[cfg(feature = "gui")]
 mod ui;
 
@@ -40,26 +45,57 @@ menevät hostin editoriin.
 
 Ympäristö:
   LIITU_SOCKET   käytä tätä socketia
+  LIITU_LANG     kieli: fi | en
   LIITU_TIMING   tulosta käynnistysaika lokiin
 
 Asetukset: ~/.config/liitu/config.toml
+";
+const HELP_EN: &str = "\
+liitu – a fast text editor
+
+Usage:
+  liitu                      new window
+  liitu FILE[:LINE] ...      open file(s), e.g. src/main.rs:42
+  liitu +LINE FILE           open at LINE
+  liitu FOLDER               open a folder with the file tree
+  liitu mcp                  MCP server (stdio) for AI tools
+  liitu -- -file             a path starting with a dash
+
+The editor starts in the background the first time; later opens go to the
+same process. In a container (if /run/liitu exists) opens go to the host
+editor.
+
+Environment:
+  LIITU_SOCKET   use this socket
+  LIITU_LANG     language: fi | en
+  LIITU_TIMING   log the startup time
+
+Settings: ~/.config/liitu/config.toml
 ";
 
 fn main() -> ExitCode {
     let started = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Komentorivin kieli: LIITU_LANG tai järjestelmän kieli (editori lukee myös asetustiedoston)
+    i18n::init(None);
     match args.first().map(String::as_str) {
         #[cfg(feature = "gui")]
         Some("--server") => ui::run_server(started),
         #[cfg(not(feature = "gui"))]
         Some("--server") => {
             let _ = started;
-            eprintln!("liitu: tämä on asiakasversio ilman editoria (käännetty ilman gui-featurea)");
+            eprintln!(
+                "{}",
+                tr!(
+                    "liitu: tämä on asiakasversio ilman editoria (käännetty ilman gui-featurea)",
+                    "liitu: this is a client-only build without the editor (built without the gui feature)"
+                )
+            );
             ExitCode::FAILURE
         }
         Some("mcp") => mcp::run(),
         Some("-h" | "--help") => {
-            print!("{HELP}");
+            print!("{}", if i18n::is_en() { HELP_EN } else { HELP });
             ExitCode::SUCCESS
         }
         Some("-V" | "--version") => {

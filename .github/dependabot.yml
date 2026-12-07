@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # gtk-rs-kirjastot päivitetään yhdessä (versiot sidottu toisiinsa)
+      gtk-rs:
+        patterns: ["gtk4*", "gdk4*", "gsk4*", "glib*", "gio*", "pango*", "cairo*", "graphene*", "sourceview5*", "webkit6*", "javascriptcore6*", "soup3*"]
+      muut:
+        patterns: ["*"]
+        exclude-patterns: ["gtk4*", "gdk4*", "gsk4*", "glib*", "gio*", "pango*", "cairo*", "graphene*", "sourceview5*", "webkit6*", "javascriptcore6*", "soup3*"]
+    open-pull-requests-limit: 5

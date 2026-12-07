@@ -119,8 +119,8 @@ fn run(cmd: &str, args: &[&str], dir: &Path) -> Result<String, String> {
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 match cmd {
-                    "gh" => "gh-komentoa ei löydy – asenna GitHub CLI".to_string(),
-                    _ => "az-komentoa ei löydy – asenna Azure CLI ja: az extension add --name azure-devops".to_string(),
+                    "gh" => crate::tr!("gh-komentoa ei löydy – asenna GitHub CLI", "gh command not found – install GitHub CLI"),
+                    _ => crate::tr!("az-komentoa ei löydy – asenna Azure CLI ja: az extension add --name azure-devops", "az command not found – install Azure CLI and: az extension add --name azure-devops"),
                 }
             } else {
                 format!("{cmd}: {e}")
@@ -137,22 +137,22 @@ pub fn explain_error(cmd: &str, stderr: &str) -> String {
     let s = stderr.to_lowercase();
     match cmd {
         "gh" if s.contains("gh auth login") || s.contains("not logged") || s.contains("authentication") => {
-            "Ei kirjautunut: gh auth login".into()
+            crate::tr!("Ei kirjautunut: gh auth login", "Not logged in: gh auth login")
         }
         "gh" if s.contains("could not resolve") || s.contains("not found") => {
-            "Repoa ei löydy tai ei pääsyä (tarkista gh auth status)".into()
+            crate::tr!("Repoa ei löydy tai ei pääsyä (tarkista gh auth status)", "Repository not found or no access (check gh auth status)")
         }
         "az" if s.contains("is misspelled or not recognized") || s.contains("extension") && s.contains("devops") => {
-            "Asenna laajennus: az extension add --name azure-devops".into()
+            crate::tr!("Asenna laajennus: az extension add --name azure-devops", "Install the extension: az extension add --name azure-devops")
         }
         "az" if s.contains("az login") || s.contains("az devops login") || s.contains("authenticat") || s.contains("401") => {
-            "Ei kirjautunut: az login (tai az devops login PAT-tokenilla)".into()
+            crate::tr!("Ei kirjautunut: az login (tai az devops login PAT-tokenilla)", "Not logged in: az login (or az devops login with a PAT)")
         }
         "az" if s.contains("tf401019") || s.contains("does not exist") || s.contains("403") => {
-            "Repoa ei löydy tai ei pääsyä".into()
+            crate::tr!("Repoa ei löydy tai ei pääsyä", "Repository not found or no access")
         }
         _ => {
-            let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("tuntematon virhe");
+            let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or(crate::trs!("tuntematon virhe", "unknown error"));
             format!("{cmd}: {}", first.trim())
         }
     }
@@ -160,7 +160,7 @@ pub fn explain_error(cmd: &str, stderr: &str) -> String {
 
 pub fn parse_gh(json: &str) -> Result<Vec<Pr>, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("gh: {e}"))?;
-    let list = v.as_array().ok_or("gh: odottamaton vastaus")?;
+    let list = v.as_array().ok_or(crate::tr!("gh: odottamaton vastaus", "gh: unexpected response"))?;
     Ok(list
         .iter()
         .map(|p| Pr {
@@ -176,7 +176,7 @@ pub fn parse_gh(json: &str) -> Result<Vec<Pr>, String> {
 
 pub fn parse_ado(json: &str) -> Result<Vec<Pr>, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("az: {e}"))?;
-    let list = v.as_array().ok_or("az: odottamaton vastaus")?;
+    let list = v.as_array().ok_or(crate::tr!("az: odottamaton vastaus", "az: unexpected response"))?;
     Ok(list
         .iter()
         .map(|p| {
@@ -196,8 +196,8 @@ pub fn parse_ado(json: &str) -> Result<Vec<Pr>, String> {
 
 /// Hakee avoimet PR:t. Ajetaan taustasäikeessä (verkkokutsu).
 pub fn fetch(root: &Path) -> Result<(Provider, Vec<Pr>), String> {
-    let url = crate::git::remote_url(root).ok_or("Repolla ei ole remotea")?;
-    let provider = detect(&url).ok_or_else(|| format!("Tuntematon palvelu: {url}"))?;
+    let url = crate::git::remote_url(root).ok_or(crate::tr!("Repolla ei ole remotea", "The repository has no remote"))?;
+    let provider = detect(&url).ok_or_else(|| crate::tr!("Tuntematon palvelu: {url}", "Unknown service: {url}"))?;
     let prs = match &provider {
         Provider::GitHub { owner, repo } => {
             let r = format!("{owner}/{repo}");

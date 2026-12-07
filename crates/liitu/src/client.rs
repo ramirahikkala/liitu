@@ -50,7 +50,7 @@ impl Conn {
         self.writer.write_all(&line)?;
         let mut resp = String::new();
         if self.reader.read_line(&mut resp)? == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "editori sulki yhteyden"));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, crate::tr!("editori sulki yhteyden", "the editor closed the connection")));
         }
         serde_json::from_str(&resp).map_err(io::Error::other)
     }
@@ -93,21 +93,21 @@ pub fn connect(allow_spawn: bool) -> Result<Conn, String> {
         Ok(c) => return Ok(c),
         Err(e) if !(allow_spawn && may_spawn) => {
             return Err(if may_spawn {
-                "editori ei ole käynnissä".to_string()
+                crate::tr!("editori ei ole käynnissä", "the editor is not running")
             } else {
-                format!("hostin editoriin ei saada yhteyttä ({}): {e}", path.display())
+                crate::tr!("hostin editoriin ei saada yhteyttä ({}): {e}", "cannot connect to the host editor ({}): {e}", path.display())
             });
         }
         Err(_) => {}
     }
-    spawn_server().map_err(|e| format!("editorin käynnistys epäonnistui: {e}"))?;
+    spawn_server().map_err(|e| crate::tr!("editorin käynnistys epäonnistui: {e}", "starting the editor failed: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match open_conn(&path) {
             Ok(c) => return Ok(c),
             Err(e) if Instant::now() > deadline => {
-                return Err(format!(
-                    "editori ei käynnistynyt: {e} (loki: {})",
+                return Err(crate::tr!(
+                    "editori ei käynnistynyt: {e} (loki: {})", "the editor did not start: {e} (log: {})",
                     runtime_dir().join("liitu.log").display()
                 ));
             }
@@ -142,7 +142,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
     let cwd = match std::env::current_dir() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("liitu: nykyhakemisto: {e}");
+            eprintln!("{}", crate::tr!("liitu: nykyhakemisto: {e}", "liitu: current directory: {e}"));
             return ExitCode::FAILURE;
         }
     };
@@ -160,7 +160,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
                 continue;
             }
             if a.starts_with('-') && a.len() > 1 {
-                eprintln!("liitu: tuntematon valitsin {a} (katso liitu --help)");
+                eprintln!("{}", crate::tr!("liitu: tuntematon valitsin {a} (katso liitu --help)", "liitu: unknown option {a} (see liitu --help)"));
                 return ExitCode::from(2);
             }
         }

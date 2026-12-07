@@ -1,5 +1,6 @@
 //! Editoriprosessi (`liitu --server`): GTK-sovellus + socket-kuuntelijat.
 
+mod demo;
 mod gitview;
 mod history;
 mod quickopen;
@@ -151,7 +152,7 @@ impl App {
             Request::Highlight { path, start_line, end_line, note } => {
                 let real = origin.resolve(&path)?;
                 if real.is_dir() {
-                    return Err(format!("{path} on hakemisto"));
+                    return Err(crate::tr!("{path} on hakemisto", "{path} is a directory"));
                 }
                 let (_, tab) = self.open_path(real, None, None, origin.guard())?;
                 let tab = tab.expect("tiedostolle palautetaan välilehti");
@@ -222,7 +223,7 @@ impl App {
         json!({ "windows": windows, "active_file": active_file })
     }
 
-    fn on_first_window(&self, win: &Rc<Win>) {
+    fn on_first_window(self: &Rc<Self>, win: &Rc<Win>) {
         if std::env::var_os("LIITU_TIMING").is_some() {
             let started = self.started;
             win.window.connect_map(move |w| {
@@ -238,6 +239,13 @@ impl App {
                     *id.borrow_mut() = Some(handler);
                 }
             });
+        }
+        // Kehityskäyttöön: demoskripti (README-kuvat ja animaatio)
+        if let (Ok(script), Some(out)) = (
+            std::env::var("LIITU_DEMO").map(|p| std::fs::read_to_string(p).unwrap_or_default()),
+            std::env::var_os("LIITU_DEMO_OUT"),
+        ) {
+            demo::run(self.clone(), win.clone(), script, out.into());
         }
         // Kehityskäyttöön: kuvakaappaus ikkunasta (LIITU_SCREENSHOT=/polku.png)
         if let Some(out) = std::env::var_os("LIITU_SCREENSHOT") {
@@ -273,46 +281,58 @@ impl App {
     }
 }
 
-fn screenshot(window: &gtk::ApplicationWindow, out: &Path) -> Result<(), String> {
-    // Otsikkopalkki ja sisältö erikseen (koko ikkunan paintable on tyhjä), päällekkäin
+pub(crate) fn screenshot(window: &gtk::ApplicationWindow, out: &Path) -> Result<(), String> {
+    // Otsikkopalkki ja sisältö erikseen (koko ikkunan paintable on tyhjä), päällekkäin.
+    // Näkyvät popoverit ovat omia pintojaan: piirretään ne päälle laskettuun kohtaan.
     let child = window.child().ok_or("ikkunalla ei ole sisältöä")?;
-    let parts: Vec<gtk::Widget> = window.titlebar().into_iter().chain(std::iter::once(child)).collect();
+    let title_h = window.titlebar().map(|t| t.height()).unwrap_or(0) as f32;
     let snapshot = gtk::Snapshot::new();
-    let mut y = 0.0f32;
-    for w in &parts {
-        let (width, height) = (w.width() as f64, w.height() as f64);
-        snapshot.save();
-        snapshot.translate(&gtk::graphene::Point::new(0.0, y));
-        gtk::WidgetPaintable::new(Some(w)).snapshot(&snapshot, width, height);
-        snapshot.restore();
-        y += height as f32;
+    if let Some(t) = window.titlebar() {
+        gtk::WidgetPaintable::new(Some(&t)).snapshot(&snapshot, t.width() as f64, t.height() as f64);
     }
-    let node = snapshot.to_node().ok_or("tyhjä ikkuna")?;
-    let renderer = window.renderer().ok_or("ei rendereriä")?;
-    let texture = renderer.render_texture(&node, None);
-    texture.save_to_png(out).map_err(|e| e.to_string())?;
-    // Näkyvät popoverit omiin kuviinsa (ne ovat erillisiä pintoja)
-    let mut stack: Vec<gtk::Widget> = window.child().into_iter().collect();
-    let mut n = 0;
+    snapshot.save();
+    snapshot.translate(&gtk::graphene::Point::new(0.0, title_h));
+    gtk::WidgetPaintable::new(Some(&child)).snapshot(&snapshot, child.width() as f64, child.height() as f64);
+    let (cw, ch) = (child.width() as f32, child.height() as f32);
+    let mut stack = vec![child.clone()];
     while let Some(w) = stack.pop() {
         let mut c = w.first_child();
-        while let Some(ch) = c {
-            c = ch.next_sibling();
-            stack.push(ch);
+        while let Some(x) = c {
+            c = x.next_sibling();
+            stack.push(x);
         }
-        if let Some(p) = w.downcast_ref::<gtk::Popover>() {
-            if p.is_visible() && p.width() > 0 {
-                let snap = gtk::Snapshot::new();
-                gtk::WidgetPaintable::new(Some(p)).snapshot(&snap, p.width() as f64, p.height() as f64);
-                if let Some(node) = snap.to_node() {
-                    n += 1;
-                    let path = out.with_extension(format!("popover{n}.png"));
-                    renderer.render_texture(&node, None).save_to_png(&path).map_err(|e| e.to_string())?;
-                }
-            }
+        let Some(p) = w.downcast_ref::<gtk::Popover>() else { continue };
+        if !p.is_visible() || p.width() == 0 {
+            continue;
         }
+        let Some(parent) = p.parent() else { continue };
+        let r = match p.pointing_to() {
+            (true, r) => r,
+            _ => gtk::gdk::Rectangle::new(0, 0, parent.width(), parent.height()),
+        };
+        let Some(o) = parent.compute_point(&child, &gtk::graphene::Point::new(r.x() as f32, r.y() as f32)) else { continue };
+        let (rx, ry, rw, rh) = (o.x(), o.y(), r.width() as f32, r.height() as f32);
+        let (pw, ph) = (p.width() as f32, p.height() as f32);
+        let (x, y) = match p.position() {
+            gtk::PositionType::Top => (rx + rw / 2.0 - pw / 2.0, ry - ph),
+            gtk::PositionType::Left => (rx - pw, ry + rh / 2.0 - ph / 2.0),
+            gtk::PositionType::Right => (rx + rw, ry + rh / 2.0 - ph / 2.0),
+            _ => (rx + rw / 2.0 - pw / 2.0, ry + rh),
+        };
+        let x = x.clamp(0.0, (cw - pw).max(0.0));
+        let y = y.clamp(0.0, (ch - ph).max(0.0));
+        snapshot.save();
+        snapshot.translate(&gtk::graphene::Point::new(x, y));
+        gtk::WidgetPaintable::new(Some(p)).snapshot(&snapshot, pw as f64, ph as f64);
+        snapshot.restore();
     }
-    Ok(())
+    snapshot.restore();
+    let node = snapshot.to_node().ok_or("tyhjä ikkuna")?;
+    let renderer = window.renderer().ok_or("ei rendereriä")?;
+    // Rajataan kapeimman osan levyiseksi (otsikkopalkki voi olla sisältöä kapeampi)
+    let width = window.titlebar().map(|t| t.width()).unwrap_or(child.width()).min(child.width()) as f32;
+    let viewport = gtk::graphene::Rect::new(0.0, 0.0, width, title_h + ch);
+    renderer.render_texture(&node, Some(&viewport)).save_to_png(out).map_err(|e| e.to_string())
 }
 
 fn pick_palette(config: &Config) -> &'static Palette {
@@ -427,6 +447,8 @@ pub fn run_server(started: Instant) -> ExitCode {
     let rx_cell = RefCell::new(Some(rx));
     gtk_app.connect_startup(move |gapp| {
         let config = Config::load().unwrap_or_default();
+        crate::i18n::init(config.language.as_deref());
+        gtk::Window::set_default_icon_name("io.github.liitu");
         let palette = pick_palette(&config);
         let blame_mode = BlameMode::parse(config.blame.as_deref().unwrap_or("line"));
         let app = Rc::new(App {
@@ -443,7 +465,11 @@ pub fn run_server(started: Instant) -> ExitCode {
 
         let accels: &[(&str, &[&str])] = &[
             ("win.new-tab", &["<Control>n"]),
-            ("win.quick-open", &["<Control>p", "<Control>o"]),
+            ("win.quick-open", &["<Control>p"]),
+            ("win.open", &["<Control>o"]),
+            ("win.find-in-project", &["<Control><Shift>f"]),
+            ("win.goto-symbol", &["<Control>r"]),
+            ("win.settings", &["<Control>comma"]),
             ("win.open-folder", &["<Control><Shift>o"]),
             ("win.save", &["<Control>s"]),
             ("win.save-as", &["<Control><Shift>s"]),

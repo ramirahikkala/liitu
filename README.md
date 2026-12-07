@@ -1,178 +1,256 @@
 # liitu
 
-Nopea tekstieditori Linuxille. Rust + GTK4 + GtkSourceView 5. Ei AI-plugareita,
-mutta AI-työkalut (esim. Claude Code) voivat ohjata sitä MCP:n kautta: avata
-tiedostoja, korostaa koodialueita ja lukea, mitä käyttäjä on valinnut.
+A fast text editor for Linux, built with Rust, GTK4 and GtkSourceView 5. It opens
+instantly, has no plugins and no built-in AI. AI tools such as Claude Code can still
+drive it from outside over MCP: open files, highlight code and read what you are
+looking at. The user interface is available in English and Finnish (*liitu* is Finnish
+for chalk).
 
-![Liitutaulu-teema](docs/liitutaulu.png)
+![liitu in action](docs/demo.gif)
 
-## Ominaisuudet
+## Features
 
-- **Ilme:** *Liitutaulu* (tumma, oletus) ja *Paperi* (vaalea). Sama paletti värittää
-  editorin, välilehdet, puun ja tilarivin.
-- **Minikartta** oikeassa reunassa: koko tiedosto pienoiskoossa, liukusäädin näyttää
-  näkyvän alueen. Klikkaa tai vedä siirtyäksesi.
-- **Git-muutokset rivinumeroiden vieressä:** vihreä = uusi rivi, keltainen = muutettu,
-  punainen viiva = rivejä poistettu. Päivittyy kirjoittaessa (verrataan HEADiin).
-  Klikkaa palkkia (tai Ctrl+Alt+C) → näet, mitä riveillä oli ennen, ja voit palauttaa
-  lohkon HEADin mukaiseksi (Ctrl+Z kumoaa). F8 / Shift+F8 siirtyy muutoksesta toiseen.
-- **Blame:** himmeästi rivin perässä tekijä, aika ja viimeisen commitin otsikko.
-  Oletuksena kursorin rivillä; Ctrl+Alt+B vaihtaa: kaikki rivit / pois / nykyinen.
-- **Muutetut tiedostot:** sivupalkin MUUTOKSET-lista, puussa värit ja M/U/A/D-merkit
-  (kansioissa piste), välilehden nimi keltaisena, jos tiedostossa on commitoimatonta.
-  Muutoslistan klikkaus avaa tiedoston sellaisenaan ensimmäisen muutoksen kohdalta;
-  rivin ±-nappi avaa diffin omaan välilehteen. Ctrl+Alt+D vaihtaa tiedosto ↔ diff.
-- **Pikahaku (Ctrl+P / Ctrl+O):** sumea haku projektin tiedostoista (git-repossa
-  `git ls-files`, joten .gitignore huomioidaan). `nimi:42` avaa riviltä, `:42` siirtyy
-  riville nykyisessä tiedostossa, välilyönti erottaa hakusanat (`ui tab`).
-- **Esikatseluvälilehdet (kuten VS Code):** yhden klikkauksen avaus puusta, muutoslistasta,
-  historiasta tai pikahausta korvaa edellisen esikatselun (kursiivi otsikko). Muokkaus,
-  tuplaklikkaus tai "Pidä auki" tekee välilehdestä pysyvän. Oikea klikkaus välilehteen:
-  sulje / muut / oikealla olevat / tallennetut / kaikki, kopioi polku. Keskiklikkaus sulkee.
-- **Historia ja pull requestit:** sivupalkin alaosassa commit-graafi (haarat, yhdistämiset,
-  haara- ja tagimerkit; klikkaus avaa commitin sisällön) ja avoimet PR:t. PR:t haetaan
-  `origin`-remoten mukaan: GitHub `gh`:lla, Azure DevOps `az repos`illa (vaatii
-  `az extension add --name azure-devops` ja `az login`). Jos pääsy puuttuu, osiossa lukee
-  mitä tehdä. Klikkaus avaa PR:n selaimessa; lista päivittyy 3 min välein.
-- **Esikatselu:** markdown natiivisti viereen, HTML omaan ikkunaan.
+### Git built in
 
-| Paperi + blame kaikilla riveillä | Commitoimattomat muutokset |
+![Editor with file tree, changes, history and blame](docs/editor.png)
+
+- **Change markers** next to the line numbers: green for new lines, yellow for changed
+  lines and red for deleted lines, compared with HEAD as you type.
+- **Peek at a change**: hover a marker, or press F8 / Shift+F8, to see what the lines
+  looked like before. One click reverts that hunk, and Ctrl+Z undoes the revert.
+
+  ![Change popover](docs/changes.png)
+
+- **Blame**: each line shows the author, age and commit title in a dim font. Ctrl+Alt+B
+  cycles between the current line, all lines and off.
+- **Changed files**: a CHANGES list in the sidebar, M/U/A/D badges in the file tree and
+  a yellow tab title when the file has uncommitted edits. Ctrl+Alt+D toggles between the
+  file and its diff.
+- **History graph**: commits from all branches with lanes, merges, branch and tag labels.
+  Click a commit to see its contents.
+- **Pull requests**: open PRs from GitHub (`gh`) or Azure DevOps (`az repos`), detected
+  from the `origin` remote. If access is missing, the section tells you which command
+  fixes it.
+
+### Find anything
+
+| Quick open (Ctrl+P) | Go to symbol (Ctrl+R) |
 |---|---|
-| ![Paperi](docs/paperi.png) | ![Muutokset](docs/muutokset.png) |
+| ![Quick open](docs/quick-open.png) | ![Symbols](docs/symbols.png) |
 
-## Käyttö
+- **Quick open (Ctrl+P)**: fuzzy search over the project's files. It uses
+  `git ls-files`, so `.gitignore` is respected. Type `name:42` to open a file at a line,
+  or `:42` to jump to a line in the current file.
+- **Go to symbol (Ctrl+R, or `@` in quick open)**: functions, types and headings in the
+  current file. Supported languages: Rust, Python, JS/TS, Go, C#, C/C++/Java, shell,
+  Markdown, TOML/INI and YAML.
+- **Search in project (Ctrl+Shift+F)**: plain-text search across all files with
+  `git grep` (or `rg`/`grep` outside git). A lowercase query ignores case, and the current
+  selection becomes the query.
 
-```
-liitu                      uusi ikkuna
-liitu TIEDOSTO[:RIVI] ...  avaa tiedosto(t), esim. src/main.rs:42
-liitu +RIVI TIEDOSTO       avaa riviltä
-liitu KANSIO               avaa kansio tiedostopuun kanssa
-liitu mcp                  MCP-palvelin (stdio)
-```
+  ![Search in project](docs/search.png)
 
-Ensimmäinen kutsu käynnistää editorin taustalle; seuraavat avaukset menevät
-samaan prosessiin socketin kautta (`$XDG_RUNTIME_DIR/liitu/liitu.sock`).
-Editori sammuu, kun viimeinen ikkuna suljetaan. Loki: `$XDG_RUNTIME_DIR/liitu/liitu.log`.
+### Editing
 
-| Näppäin | Toiminto |
-|---|---|
-| Ctrl+P tai Ctrl+O | pikahaku: etsi tiedosto (haussa Ctrl+O = selaa levyltä) |
-| Ctrl+N / Ctrl+Shift+O | uusi välilehti / avaa kansio |
-| Ctrl+S / Ctrl+Shift+S | tallenna / tallenna nimellä |
-| Ctrl+W / Ctrl+Q | sulje välilehti / lopeta |
-| Ctrl+F, Enter, Shift+Enter | etsi, seuraava, edellinen |
-| Ctrl+Shift+V | esikatselu: markdown viereen, HTML omaan ikkunaan |
-| Ctrl+B / Ctrl+Shift+M | tiedostopuu / minikartta näkyviin tai piiloon |
-| Ctrl+Alt+D | vaihda: tiedosto ↔ sen commitoimattomat muutokset (diff) |
-| Ctrl+Alt+C | muutos kursorin rivillä (sama kuin muutospalkin klikkaus) |
-| F8 / Shift+F8 | seuraava / edellinen muutos |
-| Ctrl+Alt+B | blame: nykyinen rivi → kaikki rivit → pois |
-| Ctrl+PgUp / Ctrl+PgDn | edellinen / seuraava välilehti |
-| Esc (editorissa) | poista korostukset |
+- **Preview tabs** like VS Code: a single click in the tree, the changes list, the
+  history or quick open reuses one italic preview tab, so tabs don't pile up. Editing the
+  file, double-clicking it or choosing "Keep open" makes the tab permanent.
+- **Tab menu** (right-click): close, close others, close to the right, close saved,
+  close all, copy path. A middle click closes the tab.
+- **Minimap** on the right with the whole file in miniature.
+- **Markdown preview** (Ctrl+Shift+V), rendered natively next to the editor. HTML preview
+  opens in its own window and reloads on save.
 
-## Rakentaminen
+  ![Markdown preview](docs/markdown.png)
+
+- **Two themes**: *Liitutaulu* (dark chalkboard, the default) and *Paperi* (light paper).
+
+  ![Light theme](docs/light.png)
+
+## Install (Ubuntu 24.04)
 
 ```sh
-cargo build --release                 # target/release/liitu ja liitu-html
-cargo test
-# Konttiin: pelkkä asiakas + MCP-silta, staattinen, ei GTK-riippuvuuksia (~640 kt)
-cargo build --release -p liitu --no-default-features --target x86_64-unknown-linux-musl
+git clone https://github.com/ramirahikkala/liitu.git ~/liitu
+cd ~/liitu
+./install.sh
 ```
 
-Hostille: käännä hostilla (tai samalla/vanhemmalla distrolla), jotta glibc- ja
-GTK-versiot täsmäävät. `liitu-html` etsitään `liitu`-binäärin vierestä tai PATHista.
+`install.sh` builds liitu if `cargo` is installed and otherwise uses an existing
+`target/release/liitu`. It installs:
 
-Riippuvuudet (Debian/Ubuntu): `libgtk-4-dev libgtksourceview-5-dev`, HTML-esikatseluun
-`libwebkitgtk-6.0-dev`.
+- `liitu` and `liitu-html` into `~/.local/bin`
+- the icon and an application menu entry into `~/.local/share`
 
-## Asetukset: `~/.config/liitu/config.toml`
+Then, from any folder:
 
-Katso [`config.example.toml`](config.example.toml).
+```sh
+liitu .                 # open the current folder
+liitu src/main.rs:42    # open a file at a line
+```
+
+If the shell can't find `liitu`, `~/.local/bin` is missing from your PATH. Ubuntu adds it
+automatically at login once the folder exists, so log out and back in, or add this line
+to `~/.bashrc`:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Building from source
+
+```sh
+sudo apt install build-essential libgtk-4-dev libgtksourceview-5-dev libwebkitgtk-6.0-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+./install.sh
+```
+
+A binary built on Ubuntu 24.04 runs on another Ubuntu 24.04 machine without Rust; only
+the GTK runtime libraries are needed. Build on the same or an older distribution than
+the one you run it on, so the glibc and GTK versions match.
+
+## Keys
+
+| Key | Action |
+|---|---|
+| Ctrl+P | quick open: find a file (`@` symbols, `:line`) |
+| Ctrl+O | open a file with the system file dialog |
+| Ctrl+Shift+F | search text in project files |
+| Ctrl+R | go to symbol |
+| Ctrl+N / Ctrl+Shift+O | new tab / open folder |
+| Ctrl+S / Ctrl+Shift+S | save / save as |
+| Ctrl+W | close tab |
+| Ctrl+F | find in file |
+| Ctrl+Shift+V | markdown / HTML preview |
+| Ctrl+B | show / hide the sidebar |
+| Ctrl+Shift+M | show / hide the minimap |
+| F8 / Shift+F8 | next / previous change |
+| Ctrl+Alt+C | show the change at the cursor |
+| Ctrl+Alt+D | toggle file / diff |
+| Ctrl+Alt+B | cycle blame: current line / all lines / off |
+| Ctrl+, | settings (opens `config.toml` in liitu) |
+| Ctrl+PgUp / Ctrl+PgDn | previous / next tab |
+| Ctrl+Q | quit |
+
+## Settings: `~/.config/liitu/config.toml`
+
+Settings live in a file. Menu → Settings (Ctrl+,) opens it in liitu and creates it from
+a template if it doesn't exist yet. Changes take effect after a restart.
+
+```toml
+language = "en"      # "en" | "fi"; default: the system language (or LIITU_LANG)
+theme = "dark"       # "dark" | "light" | "auto"
+font_size = 11
+# font_family = "JetBrains Mono"
+blame = "line"       # "line" | "all" | "off"
+minimap = true
+```
+
+See [`config.example.toml`](config.example.toml) for all options.
 
 ## MCP (Claude Code)
 
 ```sh
-claude mcp add --scope user liitu -- /polku/liitu mcp
+claude mcp add --scope user liitu -- ~/.local/bin/liitu mcp
 ```
 
-Työkalut: `open_file`, `highlight` (rivialue + huomautus editorin alareunaan),
-`clear_highlights`, `get_editor_state` (avoimet tiedostot, kursori, valinta).
-`open_file` ja `highlight` käynnistävät editorin tarvittaessa.
+Tools:
 
-## Kontit
+- `open_file`: open a file, optionally at a line.
+- `highlight`: highlight a line range and show a note in the editor's bottom bar.
+- `clear_highlights`: remove highlights.
+- `get_editor_state`: open files, cursor and selection.
 
-Kontissa ajettu `liitu tiedosto` tai `liitu mcp` puhuu hostin editorille.
+`open_file` and `highlight` start the editor if it isn't running.
+
+## Containers
+
+Running `liitu file` or `liitu mcp` inside a dev container talks to the editor on the host.
 
 ```
- KONTTI                                  HOST
- liitu /workspace/x.rs ──► /run/liitu/liitu.sock  ═══ bind-mount ═══
-                                         ~/.local/state/liitu/remote/<nimi>/liitu.sock
-                                         editori: /workspace/x.rs → ~/proj/x.rs
+ CONTAINER                                HOST
+ liitu /workspace/x.rs ──► /run/liitu/liitu.sock  ═══ bind mount ═══
+                                          ~/.local/state/liitu/remote/<name>/liitu.sock
+                                          editor: /workspace/x.rs → ~/proj/x.rs
 ```
 
-- Jokaisella kontilla on **oma socket-hakemisto**. Editori päättelee pyynnön
-  lähteen siitä, mihin sockettiin yhteys tuli – ei koskaan asiakkaan väitteistä.
-- Polku käsitellään järjestyksessä: normalisointi (`..` pois) → muunnos mountin
-  perusteella → **realpath hostilla** → tarkistus, että tulos on saman kontin
-  mountin sisällä. Symlinkit mountin ulkopuolelle ja roikkuvat symlinkit hylätään.
-- Kontti näkee `get_editor_state`-vastauksessa vain omien mounttiensa tiedostot,
-  kontin poluilla. Hostin muut tiedostot ja niiden valinnat eivät näy.
-- Kontista avattu tiedosto tarkistetaan uudelleen ennen tallennusta (jos polku
-  on vaihdettu symlinkiksi välissä, tallennus estetään).
-- Protokolla: yksi JSON-rivi per pyyntö, max 64 kt, tuntemattomat kentät ja
-  komennot hylätään.
+- **One socket directory per container.** The editor decides where a request came from
+  by which socket it arrived on, never from what the client claims.
+- **Path checks:** each path is normalized (`..` removed), mapped through the container's
+  mounts, resolved with **realpath on the host**, and checked to be inside that
+  container's mounts. Symlinks pointing outside a mount and dangling symlinks are
+  rejected.
+- **Isolation:** a container sees only files inside its own mounts in
+  `get_editor_state`, shown with container paths.
+- **Save re-check:** a file opened from a container is checked again before it is saved.
+- **Protocol:** one JSON line per request, at most 64 KB; unknown fields and commands are
+  rejected.
 
-### Devenvin ylläpidolle
+### For dev environment maintainers
 
-1. Hostilla **ennen kontin käynnistystä**: `mkdir -p ~/.local/state/liitu/remote/<nimi>`
-   (muuten Docker luo hakemiston rootin omistamana, eikä editori voi luoda socketia).
-2. Liitä **hakemisto** (ei socket-tiedostoa) konttiin polkuun `/run/liitu`.
-   Editori luo socketin uudelleen joka käynnistyksellä, joten tiedostotason
-   mount katkeaisi.
-3. Kopioi staattinen asiakas konttiin PATHiin, esim. `/usr/local/bin/liitu`.
-4. Hostin `config.toml`:iin `[[remote]]`-merkintä samalla nimellä ja samoilla
-   mounteilla kuin compose-tiedostossa. Editori pitää käynnistää uudelleen, jotta
-   uusi remote otetaan käyttöön.
-5. Kontin käyttäjän uid:n pitää saada yhdistää socketiin (sama uid kuin hostin
-   käyttäjällä, tai hakemiston oikeudet sen mukaan).
+1. On the host, **before the container starts**:
+   `mkdir -p ~/.local/state/liitu/remote/<name>`. Otherwise Docker creates the directory
+   owned by root and the editor can't create its socket there.
+2. Mount the **directory** (not the socket file) into the container at `/run/liitu`. The
+   editor recreates the socket on every start, so a file-level mount would break.
+3. Copy the static client into the container's PATH, for example
+   `/usr/local/bin/liitu`. Build it with:
+   `cargo build --release -p liitu --no-default-features --target x86_64-unknown-linux-musl`
+   (about 640 KB, no GTK dependencies).
+4. Add a `[[remote]]` entry to the host's `config.toml` with the same name and mounts as
+   the compose file, then restart the editor.
+5. The container user's uid must be allowed to connect to the socket: use the same uid as
+   the host user, or set the directory permissions to match.
 
-Kun `/run/liitu` on olemassa, asiakas ei koskaan käynnistä editoria kontissa,
-vaan ilmoittaa, jos hostin editori ei ole käynnissä.
+When `/run/liitu` exists, the client never starts an editor inside the container. It
+reports an error if the host editor isn't running.
 
-## Rakenne
+## Project structure
 
 ```
 crates/liitu/src/
-  main.rs       komentorivi
-  client.rs     asiakas: yhdistää tai käynnistää editorin (ei GTK:ta)
-  protocol.rs   socket-protokolla ja validointi
-  paths.rs      polkujen muunnos ja rajatarkistus (+ testit)
-  config.rs     asetukset
-  server.rs     socket-kuuntelijat (säikeet → GTK:n pääsäie)
-  mcp.rs        MCP-silta
-  markdown.rs   natiivi markdown-esikatselu (pulldown-cmark → GtkTextView)
-  git.rs        git status / blame / diff ja rivien muutostila (similar-crate)
-  ui/           GTK: sovellus, ikkuna, välilehti, sivupalkki,
-                theme.rs (paletit → värimaailma + CSS), gitview.rs (blame ja muutospalkit)
-crates/liitu-html/  HTML-esikatselu omana prosessinaan (WebKitGTK), jotta
-                    liitu ei linkitä WebKitiä
+  main.rs       command line
+  client.rs     client: connects to the editor or starts it (no GTK)
+  protocol.rs   socket protocol and validation
+  paths.rs      path mapping and containment checks
+  config.rs     settings
+  i18n.rs       English / Finnish (tr! macro)
+  server.rs     socket listeners (threads → GTK main thread)
+  mcp.rs        MCP bridge
+  fuzzy.rs      fuzzy matching for quick open
+  search.rs     search in project (git grep / rg / grep)
+  symbols.rs    symbol extraction for go to symbol
+  graph.rs      commit graph lanes
+  prs.rs        pull requests (gh / az)
+  git.rs        git status, blame, diff, log
+  markdown.rs   native markdown preview (pulldown-cmark → GtkTextView)
+  ui/           GTK: app, window, tabs, sidebar, history, quick open, theme
+crates/liitu-html/  HTML preview as its own process (WebKitGTK),
+                    so liitu itself doesn't link WebKit
 ```
 
-## Kehitys
+## Development
 
-- `LIITU_TIMING=1` kirjoittaa lokiin, montako ms kului ensimmäiseen ruutuun.
-- `LIITU_SCREENSHOT=/tmp/x.png` (+ `LIITU_SCREENSHOT_DELAY_MS`,
-  `LIITU_SCREENSHOT_ACTION=win.quick-open,win.x`, `LIITU_SCREENSHOT_TYPE=teksti`) ottaa
-  kuvakaappauksen ensimmäisestä ikkunasta; näkyvät popoverit tallentuvat omiin kuviinsa.
-- Kontissa ilman GPU:ta `GSK_RENDERER=cairo` on selvästi nopein (≈100 ms ensimmäiseen ruutuun).
+```sh
+cargo build --release
+cargo test
+```
 
-## Tunnetut rajoitukset
+- `LIITU_TIMING=1` logs how many milliseconds it took to draw the first frame.
+- `LIITU_LANG=en|fi` overrides the language.
+- `LIITU_DEMO=script.txt LIITU_DEMO_OUT=dir` runs a demo script (actions, typing,
+  screenshots); the README images and animation are made this way. See
+  `crates/liitu/src/ui/demo.rs` for the commands.
+- In a container without a GPU, `GSK_RENDERER=cairo` is much faster (about 100 ms to the
+  first frame).
 
-- Ei korvaa-toimintoa, siirry riville -toimintoa eikä ulkoisten muutosten tunnistusta vielä.
-- Git-tila päivittyy avattaessa, tallennettaessa, ikkunan saadessa fokuksen ja 5 s välein
-  (muutoslista), ei tiedostojärjestelmän muutosten perusteella.
-- Markdown-esikatselu ei näytä kuvia eikä vieritä editorin mukana.
-- Teema valitaan käynnistyksessä (`theme`-asetus); GTK 4.14 ei seuraa työpöydän tummaa tilaa itse.
-- Rajatarkistuksen ja tiedoston lukemisen välissä on pieni aikaikkuna (TOCTOU), jossa
-  kontti voisi vaihtaa polun symlinkiksi. Tallennus tarkistaa uudelleen; täysi korjaus
-  vaatisi `openat2(RESOLVE_BENEATH)`-pohjaisen tiedostokäsittelyn.
+## Known limitations
+
+- No replace and no detection of changes made outside the editor yet.
+- Git state refreshes on open, on save, when the window gets focus and every 5 seconds,
+  not on file system events.
+- The markdown preview doesn't show images or scroll with the editor.
+- The theme is chosen at startup; GTK 4.14 doesn't follow the desktop's dark mode by
+  itself.
+- Between the containment check and reading a file there is a small time window (TOCTOU)
+  in which a container could swap the path for a symlink. Saving re-checks the path; a
+  complete fix needs `openat2(RESOLVE_BENEATH)`-based file access.

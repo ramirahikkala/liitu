@@ -9,13 +9,24 @@
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::fuzzy;
+use crate::{fuzzy, search, symbols};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    /// Tiedostot (ja `@` symbolit, `:` rivi)
+    Files,
+    /// Teksti projektin tiedostoista
+    Text,
+}
+
+/// Nykyinen tiedosto symbolihakua varten: (teksti, kielitunniste, polku).
+pub type Current = (String, String, String);
 
 const MAX_RESULTS: usize = 60;
 const MAX_WALK_FILES: usize = 100_000;
@@ -102,6 +113,12 @@ pub struct QuickOpen {
     on_open: Box<dyn Fn(PathBuf, Option<u32>)>,
     on_goto_line: Box<dyn Fn(u32)>,
     on_browse: Box<dyn Fn()>,
+    mode: Cell<Mode>,
+    base: RefCell<Option<PathBuf>>,
+    current: RefCell<Option<Current>>,
+    symbols: RefCell<Option<Vec<symbols::Symbol>>>,
+    search_gen: Cell<u64>,
+    search_timer: RefCell<Option<glib::SourceId>>,
 }
 
 impl QuickOpen {
@@ -112,7 +129,7 @@ impl QuickOpen {
         on_browse: impl Fn() + 'static,
     ) -> Rc<QuickOpen> {
         let entry = gtk::SearchEntry::builder()
-            .placeholder_text("Etsi tiedosto…   (nimi:rivi avaa riviltä, :rivi siirtyy riville)")
+            .placeholder_text(crate::tr!("Etsi tiedosto…   (nimi:rivi avaa riviltä, :rivi siirtyy riville)", "Find file…"))
             .hexpand(true)
             .build();
         let list = gtk::ListBox::builder()
@@ -154,6 +171,12 @@ impl QuickOpen {
             on_open: Box::new(on_open),
             on_goto_line: Box::new(on_goto_line),
             on_browse: Box::new(on_browse),
+            mode: Cell::new(Mode::Files),
+            base: RefCell::new(None),
+            current: RefCell::new(None),
+            symbols: RefCell::new(None),
+            search_gen: Cell::new(0),
+            search_timer: RefCell::new(None),
         });
 
         let w = Rc::downgrade(&qo);
@@ -213,9 +236,24 @@ impl QuickOpen {
     }
 
     /// Avaa haun. `base`: hakemisto, jonka tiedostoista haetaan.
-    pub fn show(self: &Rc<Self>, base: Option<PathBuf>, open_tabs: Vec<PathBuf>) {
+    pub fn show(
+        self: &Rc<Self>,
+        mode: Mode,
+        base: Option<PathBuf>,
+        open_tabs: Vec<PathBuf>,
+        current: Option<Current>,
+        initial: &str,
+    ) {
+        self.mode.set(mode);
         *self.open_tabs.borrow_mut() = open_tabs;
-        if let Some(base) = base {
+        *self.current.borrow_mut() = current;
+        *self.symbols.borrow_mut() = None;
+        *self.base.borrow_mut() = base.clone();
+        self.entry.set_placeholder_text(Some(&match mode {
+            Mode::Files => crate::tr!("Etsi tiedosto…   @symboli · :rivi · nimi:rivi", "Find file…   @symbol · :line · name:line"),
+            Mode::Text => crate::tr!("Hae projektin tiedostoista…", "Search in project files…"),
+        }));
+        if let (Mode::Files, Some(base)) = (mode, base) {
             let stale = match &*self.index.borrow() {
                 Some(i) => i.base != base || i.loaded.elapsed() > Duration::from_secs(5),
                 None => true,
@@ -227,10 +265,20 @@ impl QuickOpen {
         let parent = self.popover.parent().expect("popoverilla on vanhempi");
         let w = parent.width();
         self.popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(w / 2, 8, 1, 1)));
-        self.entry.set_text("");
+        // Tyhjennetään vanhat tulokset ennen avausta
+        while let Some(child) = self.list.first_child() {
+            self.list.remove(&child);
+        }
+        self.items.borrow_mut().clear();
+        self.entry.set_text(initial);
         self.refilter();
         self.popover.popup();
         self.entry.grab_focus();
+        if initial == "@" {
+            self.entry.set_position(-1);
+        } else {
+            self.entry.select_region(0, -1);
+        }
     }
 
     fn load(self: &Rc<Self>, base: PathBuf) {
@@ -251,16 +299,154 @@ impl QuickOpen {
         });
     }
 
-    fn refilter(&self) {
+    fn refilter(self: &Rc<Self>) {
         let text = self.entry.text();
+        if self.mode.get() == Mode::Text {
+            return self.schedule_text_search(text.to_string());
+        }
+        if let Some(q) = text.trim_start().strip_prefix('@') {
+            return self.filter_symbols(q.trim());
+        }
+        self.filter_files(&text);
+    }
+
+    fn filter_symbols(&self, query: &str) {
+        if self.symbols.borrow().is_none() {
+            let syms = self.current.borrow().as_ref().map(|(t, l, p)| symbols::extract(t, l, p)).unwrap_or_default();
+            *self.symbols.borrow_mut() = Some(syms);
+        }
+        let syms = self.symbols.borrow();
+        let syms = syms.as_deref().unwrap_or(&[]);
+        let mut scored: Vec<(i32, &symbols::Symbol, Vec<usize>)> = syms
+            .iter()
+            .filter_map(|s| fuzzy::score(query, &s.name).map(|(sc, idx)| (sc, s, idx)))
+            .collect();
+        if !query.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.line.cmp(&b.1.line)));
+        }
+        let mut items = Vec::new();
+        let mut rows = Vec::new();
+        for (_, s, idx) in scored.into_iter().take(MAX_RESULTS * 4) {
+            let indent = "  ".repeat(if query.is_empty() { s.depth.min(6) } else { 0 });
+            rows.push((
+                format!("{indent}{}", mark(&s.name, &idx)),
+                format!("{} · {}", glib::markup_escape_text(&s.kind), s.line),
+            ));
+            items.push(Item::GotoLine(s.line));
+        }
+        let hint = if self.current.borrow().is_none() {
+            crate::tr!("Ei avointa tiedostoa", "No open file")
+        } else if syms.is_empty() {
+            crate::tr!("Tiedostosta ei löytynyt symboleita", "No symbols found in this file")
+        } else {
+            crate::tr!("{} symbolia · Enter siirtyy · Esc sulje", "{} symbols · Enter jumps · Esc closes", syms.len())
+        };
+        self.set_rows(rows, items, &hint);
+    }
+
+    fn schedule_text_search(self: &Rc<Self>, query: String) {
+        if let Some(id) = self.search_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let generation = self.search_gen.get() + 1;
+        self.search_gen.set(generation);
+        let Some(base) = self.base.borrow().clone() else {
+            return self.set_rows(Vec::new(), Vec::new(), &crate::tr!("Ei kansiota, josta hakea", "No folder to search"));
+        };
+        if query.trim().chars().count() < 2 {
+            return self.set_rows(Vec::new(), Vec::new(), &crate::tr!("Kirjoita vähintään 2 merkkiä", "Type at least 2 characters"));
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            let Some(q) = weak.upgrade() else { return };
+            *q.search_timer.borrow_mut() = None;
+            q.hint.set_text(&crate::tr!("Haetaan…", "Searching…"));
+            let weak = Rc::downgrade(&q);
+            glib::spawn_future_local(async move {
+                let (b, qs) = (base.clone(), query.clone());
+                let res = gio::spawn_blocking(move || search::search(&b, &qs)).await;
+                let Some(q) = weak.upgrade() else { return };
+                if q.search_gen.get() != generation {
+                    return; // uudempi haku jo käynnissä
+                }
+                let (matches, truncated) = match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => return q.set_rows(Vec::new(), Vec::new(), &e),
+                    Err(_) => return,
+                };
+                let files: std::collections::HashSet<&str> = matches.iter().map(|m| m.path.as_str()).collect();
+                let hint = if matches.is_empty() {
+                    crate::tr!("Ei osumia", "No matches")
+                } else if truncated {
+                    crate::tr!("Yli {} osumaa – tarkenna hakua", "Over {} matches – refine your search", search::MAX_RESULTS)
+                } else {
+                    crate::tr!(
+                        "{} osumaa {} · Enter avaa · Esc sulje",
+                        "{} matches in {} · Enter opens · Esc closes",
+                        matches.len(),
+                        if files.len() == 1 { crate::tr!("1 tiedostossa", "1 file") } else { crate::tr!("{} tiedostossa", "{} files", files.len()) }
+                    )
+                };
+                let mut rows = Vec::new();
+                let mut items = Vec::new();
+                for m in &matches {
+                    let ranges = search::highlight_ranges(&m.text, query.trim());
+                    rows.push((mark_ranges(&m.text, &ranges), format!("{}:{}", glib::markup_escape_text(&m.path), m.line)));
+                    items.push(Item::File { path: search::full_path(&base, m), line: Some(m.line) });
+                }
+                q.set_rows(rows, items, &hint);
+            });
+        });
+        *self.search_timer.borrow_mut() = Some(id);
+    }
+
+    /// Täyttää listan: (pääteksti markupina, lisätieto markupina).
+    fn set_rows(&self, rows: Vec<(String, String)>, items: Vec<Item>, hint: &str) {
+        self.hint.set_text(hint);
+        while let Some(child) = self.list.first_child() {
+            self.list.remove(&child);
+        }
+        let text_mode = self.mode.get() == Mode::Text;
+        for (name, detail) in &rows {
+            let name_l = gtk::Label::builder()
+                .use_markup(true)
+                .label(name)
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .build();
+            let dir_l = gtk::Label::builder()
+                .use_markup(true)
+                .label(detail)
+                .xalign(if text_mode { 1.0 } else { 0.0 })
+                .hexpand(!text_mode)
+                .ellipsize(gtk::pango::EllipsizeMode::Start)
+                .css_classes(["liitu-quickopen-dir"])
+                .build();
+            let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            if text_mode {
+                name_l.set_hexpand(true);
+                name_l.add_css_class("liitu-quickopen-code");
+                dir_l.set_max_width_chars(36);
+            }
+            b.append(&name_l);
+            b.append(&dir_l);
+            self.list.append(&gtk::ListBoxRow::builder().child(&b).build());
+        }
+        if let Some(first) = self.list.row_at_index(0) {
+            self.list.select_row(Some(&first));
+        }
+        *self.items.borrow_mut() = items;
+    }
+
+    fn filter_files(&self, text: &str) {
         let (query, line) = split_query(text.trim());
         let mut items = Vec::new();
-        let mut rows: Vec<(String, String, Vec<usize>)> = Vec::new(); // nimi, hakemisto, korostukset
+        let mut rows: Vec<(String, String)> = Vec::new(); // nimi, hakemisto (markup)
 
         if query.is_empty() {
             if let Some(l) = line {
                 items.push(Item::GotoLine(l));
-                rows.push((format!("Siirry riville {l}"), String::new(), Vec::new()));
+                rows.push((crate::tr!("Siirry riville {}", "Go to line {}", l), String::new()));
             }
         }
 
@@ -321,38 +507,21 @@ impl QuickOpen {
 
         let count = index.as_ref().map(|i| i.files.len()).unwrap_or(0);
         let loading = self.loading.borrow().is_some();
-        self.hint.set_text(&if loading && count == 0 {
-            "Luetaan tiedostoja…".to_string()
+        let hint = if loading && count == 0 {
+            crate::tr!("Luetaan tiedostoja…", "Reading files…")
         } else {
-            format!("{count} tiedostoa · Enter avaa · ↑↓ valitse · Ctrl+O selaa levyltä · Esc sulje")
-        });
+            crate::tr!(
+                "{} tiedostoa · Enter avaa · @ symbolit · Ctrl+Shift+F hae tekstiä · Esc sulje",
+                "{} files · Enter opens · @ symbols · Ctrl+Shift+F search text · Esc closes",
+                count
+            )
+        };
         drop(index);
         drop(tabs);
-
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-        for (name, dir, _) in &rows {
-            let name_l = gtk::Label::builder().use_markup(true).label(name).xalign(0.0).build();
-            let dir_l = gtk::Label::builder()
-                .label(dir)
-                .xalign(0.0)
-                .hexpand(true)
-                .ellipsize(gtk::pango::EllipsizeMode::Start)
-                .css_classes(["liitu-quickopen-dir"])
-                .build();
-            let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            b.append(&name_l);
-            b.append(&dir_l);
-            self.list.append(&gtk::ListBoxRow::builder().child(&b).build());
-        }
-        if let Some(first) = self.list.row_at_index(0) {
-            self.list.select_row(Some(&first));
-        }
-        *self.items.borrow_mut() = items;
+        self.set_rows(rows, items, &hint);
     }
 
-    fn move_selection(&self, step: i32) {
+    pub fn move_selection(&self, step: i32) {
         let n = self.items.borrow().len() as i32;
         if n == 0 {
             return;
@@ -366,6 +535,10 @@ impl QuickOpen {
             self.entry.grab_focus();
             self.entry.set_position(-1);
         }
+    }
+
+    pub fn close(&self) {
+        self.popover.popdown();
     }
 
     fn activate(&self, idx: usize) {
@@ -392,20 +565,43 @@ fn display_rel(p: &Path, base: Option<&Path>) -> String {
     }
 }
 
-/// Polku → (nimi markupina osumat lihavoituina, hakemisto, -).
-fn split_name(rel: &str, idx: &[usize]) -> (String, String, Vec<usize>) {
-    let name_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
-    let mut name = String::new();
-    for (b, c) in rel[name_start..].char_indices() {
+/// Teksti markupiksi, annetut tavuindeksit lihavoituina.
+fn mark(text: &str, idx: &[usize]) -> String {
+    let mut out = String::new();
+    for (b, c) in text.char_indices() {
         let esc = glib::markup_escape_text(&c.to_string()).to_string();
-        if idx.contains(&(b + name_start)) {
-            name.push_str(&format!("<b><u>{esc}</u></b>"));
+        if idx.contains(&b) {
+            out.push_str(&format!("<b><u>{esc}</u></b>"));
         } else {
-            name.push_str(&esc);
+            out.push_str(&esc);
         }
     }
-    let dir = rel[..name_start].trim_end_matches('/').to_string();
-    (name, dir, Vec::new())
+    out
+}
+
+/// Teksti markupiksi, tavuvälit korostettuina.
+fn mark_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
+    let mut out = String::new();
+    let mut pos = 0;
+    for &(s, e) in ranges {
+        if s < pos || e > text.len() || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
+        }
+        out.push_str(&glib::markup_escape_text(&text[pos..s]));
+        out.push_str(&format!("<span weight=\"bold\" underline=\"single\">{}</span>", glib::markup_escape_text(&text[s..e])));
+        pos = e;
+    }
+    out.push_str(&glib::markup_escape_text(&text[pos..]));
+    out
+}
+
+/// Polku → (nimi markupina osumat lihavoituina, hakemisto markupina).
+fn split_name(rel: &str, idx: &[usize]) -> (String, String) {
+    let name_start = rel.rfind('/').map(|i| i + 1).unwrap_or(0);
+    let shifted: Vec<usize> = idx.iter().filter(|&&i| i >= name_start).map(|i| i - name_start).collect();
+    let name = mark(&rel[name_start..], &shifted);
+    let dir = glib::markup_escape_text(rel[..name_start].trim_end_matches('/')).to_string();
+    (name, dir)
 }
 
 #[cfg(test)]

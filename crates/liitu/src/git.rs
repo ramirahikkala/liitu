@@ -68,12 +68,12 @@ impl FileStatus {
     }
     pub fn label(self) -> &'static str {
         match self {
-            FileStatus::Modified => "muutettu",
-            FileStatus::Added => "lisätty",
-            FileStatus::Deleted => "poistettu",
-            FileStatus::Renamed => "nimetty uudelleen",
-            FileStatus::Untracked => "uusi, ei gitissä",
-            FileStatus::Conflict => "konflikti",
+            FileStatus::Modified => crate::trs!("muutettu", "modified"),
+            FileStatus::Added => crate::trs!("lisätty", "added"),
+            FileStatus::Deleted => crate::trs!("poistettu", "deleted"),
+            FileStatus::Renamed => crate::trs!("nimetty uudelleen", "renamed"),
+            FileStatus::Untracked => crate::trs!("uusi, ei gitissä", "new, untracked"),
+            FileStatus::Conflict => crate::trs!("konflikti", "conflict"),
         }
     }
 }
@@ -85,7 +85,7 @@ pub fn status(root: &Path) -> Result<Vec<(PathBuf, FileStatus)>, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("git status epäonnistui".into());
+        return Err(crate::tr!("git status epäonnistui", "git status failed"));
     }
     Ok(parse_status(root, &String::from_utf8_lossy(&out.stdout)))
 }
@@ -118,7 +118,7 @@ pub fn parse_status(root: &Path, s: &str) -> Vec<(PathBuf, FileStatus)> {
 
 /// Unified diff HEADiin verrattuna. Uudelle (seuraamattomalle) tiedostolle koko sisältö lisäyksenä.
 pub fn diff_text(root: &Path, path: &Path) -> Result<String, String> {
-    let rel = rel(root, path).ok_or("ei repon sisällä")?;
+    let rel = rel(root, path).ok_or(crate::tr!("ei repon sisällä", "not inside the repository"))?;
     let out = git(root)
         .args(["diff", "--no-color", "--no-ext-diff", "HEAD", "--"])
         .arg(&rel)
@@ -158,7 +158,7 @@ pub fn log(root: &Path, limit: usize) -> Result<Vec<LogCommit>, String> {
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("git log epäonnistui (ei committeja?)".into());
+        return Err(crate::tr!("git log epäonnistui (ei committeja?)", "git log failed (no commits?)"));
     }
     Ok(parse_log(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -185,14 +185,14 @@ pub fn parse_log(s: &str) -> Vec<LogCommit> {
 /// Commitin tiedot ja muutokset näytettäväksi.
 pub fn show_commit(root: &Path, hash: &str) -> Result<String, String> {
     if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("virheellinen commit".into());
+        return Err(crate::tr!("virheellinen commit", "invalid commit"));
     }
     let out = git(root)
         .args(["show", "--no-color", "--no-ext-diff", "--format=fuller", "--stat", "--patch", hash])
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err("git show epäonnistui".into());
+        return Err(crate::tr!("git show epäonnistui", "git show failed"));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -267,7 +267,7 @@ fn git(root: &Path) -> Command {
 
 /// Tiedoston sisältö HEADissa. `Ok(None)` = tiedosto ei ole HEADissa (uusi).
 pub fn head_content(root: &Path, path: &Path) -> Result<Option<String>, String> {
-    let rel = rel(root, path).ok_or("ei repon sisällä")?;
+    let rel = rel(root, path).ok_or(crate::tr!("ei repon sisällä", "not inside the repository"))?;
     let out = git(root).arg("show").arg(format!("HEAD:./{rel}")).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
@@ -279,7 +279,7 @@ pub fn head_content(root: &Path, path: &Path) -> Result<Option<String>, String> 
 
 /// `git blame` puskurin nykyiselle sisällölle (`--contents -`).
 pub fn blame(root: &Path, path: &Path, contents: &str) -> Result<Blame, String> {
-    let rel = rel(root, path).ok_or("ei repon sisällä")?;
+    let rel = rel(root, path).ok_or(crate::tr!("ei repon sisällä", "not inside the repository"))?;
     let mut child = git(root)
         .args(["blame", "--porcelain", "--contents", "-", "--"])
         .arg(&rel)
@@ -295,7 +295,7 @@ pub fn blame(root: &Path, path: &Path, contents: &str) -> Result<Blame, String> 
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     let _ = writer.join();
     if !out.status.success() {
-        return Err("git blame epäonnistui (tiedosto ei ole repossa?)".into());
+        return Err(crate::tr!("git blame epäonnistui (tiedosto ei ole repossa?)", "git blame failed (file not in repository?)"));
     }
     Ok(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -385,12 +385,12 @@ pub fn relative_time(t: i64) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(t);
     let d = (now - t).max(0);
     match d {
-        0..60 => "juuri nyt".into(),
-        60..3600 => format!("{} min sitten", d / 60),
-        3600..86400 => format!("{} t sitten", d / 3600),
-        86400..2_592_000 => format!("{} pv sitten", d / 86400),
-        2_592_000..31_536_000 => format!("{} kk sitten", d / 2_592_000),
-        _ => format!("{} v sitten", d / 31_536_000),
+        0..60 => crate::tr!("juuri nyt", "just now"),
+        60..3600 => crate::tr!("{} min sitten", "{} min ago", d / 60),
+        3600..86400 => crate::tr!("{} t sitten", "{} h ago", d / 3600),
+        86400..2_592_000 => crate::tr!("{} pv sitten", "{} days ago", d / 86400),
+        2_592_000..31_536_000 => crate::tr!("{} kk sitten", "{} months ago", d / 2_592_000),
+        _ => crate::tr!("{} v sitten", "{} years ago", d / 31_536_000),
     }
 }
 

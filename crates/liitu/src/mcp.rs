@@ -70,7 +70,7 @@ fn call_tool(name: &str, args: &Value) -> Result<String, String> {
             "highlight" => "highlight",
             "clear_highlights" => "clear_highlights",
             "get_editor_state" => "get_state",
-            _ => return Err(format!("tuntematon työkalu: {name}")),
+            _ => return Err(crate::tr!("tuntematon työkalu: {name}", "unknown tool: {name}")),
         };
         obj.insert("cmd".into(), Value::String(cmd.into()));
         serde_json::from_value(Value::Object(obj)).map_err(|e| format!("virheelliset parametrit: {e}"))?

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="board" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f3b36"/>
+      <stop offset="1" stop-color="#1d2321"/>
+    </linearGradient>
+    <linearGradient id="chalk" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f4f1e6"/>
+      <stop offset="1" stop-color="#d9d5c6"/>
+    </linearGradient>
+    <filter id="rough" x="-10%" y="-10%" width="120%" height="120%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="3"/>
+      <feDisplacementMap in="SourceGraphic" scale="2.2"/>
+    </filter>
+  </defs>
+  <!-- taulu -->
+  <rect x="8" y="8" width="112" height="112" rx="24" fill="url(#board)"/>
+  <rect x="8.75" y="8.75" width="110.5" height="110.5" rx="23.25" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="1.5"/>
+  <!-- pyyhityt jäljet -->
+  <ellipse cx="50" cy="88" rx="34" ry="9" fill="#e3e1d8" opacity="0.05"/>
+  <!-- liidulla kirjoitettu "koodi" -->
+  <g filter="url(#rough)" stroke-linecap="round" fill="none" stroke-width="5.5">
+    <path d="M28 36 H64" stroke="#e3e1d8" stroke-opacity="0.92"/>
+    <path d="M38 50 H82" stroke="#9fc7b4" stroke-opacity="0.9"/>
+    <path d="M38 64 H62" stroke="#e3e1d8" stroke-opacity="0.75"/>
+    <path d="M28 78 H50" stroke="#e3e1d8" stroke-opacity="0.92"/>
+  </g>
+  <!-- kursori -->
+  <rect x="55" y="70" width="4.5" height="17" rx="1.5" fill="#f0d27a" filter="url(#rough)"/>
+  <!-- liitupala -->
+  <g transform="rotate(-38 92 92)">
+    <rect x="70" y="84" width="46" height="15" rx="4" fill="url(#chalk)"/>
+    <rect x="70" y="84" width="11" height="15" rx="4" fill="#f0d27a"/>
+    <rect x="74" y="84" width="7" height="15" fill="#f0d27a"/>
+    <path d="M84 87 H112" stroke="#ffffff" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round"/>
+  </g>
+</svg>

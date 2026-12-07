@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use super::quickopen::QuickOpen;
+use super::quickopen::{Mode as QuickMode, QuickOpen};
 use super::tab::{Tab, TabOptions};
 
 fn group_action(tab: &Tab, name: &str) -> Option<gio::SimpleAction> {
@@ -52,28 +52,31 @@ impl Win {
 
         let menu = gio::Menu::new();
         let file_section = gio::Menu::new();
-        file_section.append(Some("Uusi välilehti"), Some("win.new-tab"));
-        file_section.append(Some("Etsi tiedosto…"), Some("win.quick-open"));
-        file_section.append(Some("Avaa levyltä…"), Some("win.open"));
-        file_section.append(Some("Avaa kansio…"), Some("win.open-folder"));
-        file_section.append(Some("Tallenna"), Some("win.save"));
-        file_section.append(Some("Tallenna nimellä…"), Some("win.save-as"));
+        file_section.append(Some(crate::tr!("Uusi välilehti", "New tab").as_str()), Some("win.new-tab"));
+        file_section.append(Some(crate::tr!("Etsi tiedosto…", "Find file…").as_str()), Some("win.quick-open"));
+        file_section.append(Some(crate::tr!("Avaa levyltä…", "Open from disk…").as_str()), Some("win.open"));
+        file_section.append(Some(crate::tr!("Hae projektista…", "Search in project…").as_str()), Some("win.find-in-project"));
+        file_section.append(Some(crate::tr!("Siirry symboliin…", "Go to symbol…").as_str()), Some("win.goto-symbol"));
+        file_section.append(Some(crate::tr!("Avaa kansio…", "Open folder…").as_str()), Some("win.open-folder"));
+        file_section.append(Some(crate::tr!("Tallenna", "Save").as_str()), Some("win.save"));
+        file_section.append(Some(crate::tr!("Tallenna nimellä…", "Save as…").as_str()), Some("win.save-as"));
         menu.append_section(None, &file_section);
         let view_section = gio::Menu::new();
-        view_section.append(Some("Etsi"), Some("win.find"));
-        view_section.append(Some("Esikatselu (md/html)"), Some("win.preview"));
-        view_section.append(Some("Näytä/piilota tiedostopuu"), Some("win.toggle-sidebar"));
-        view_section.append(Some("Näytä/piilota minikartta"), Some("win.toggle-minimap"));
-        view_section.append(Some("Vaihda: tiedosto / diff"), Some("win.show-diff"));
-        view_section.append(Some("Näytä muutos kursorin rivillä"), Some("win.peek-change"));
-        view_section.append(Some("Seuraava muutos"), Some("win.next-change"));
-        view_section.append(Some("Edellinen muutos"), Some("win.prev-change"));
-        view_section.append(Some("Vaihda blame-tila"), Some("win.cycle-blame"));
-        view_section.append(Some("Tyhjennä korostukset"), Some("win.clear-highlights"));
+        view_section.append(Some(crate::tr!("Etsi", "Find").as_str()), Some("win.find"));
+        view_section.append(Some(crate::tr!("Esikatselu (md/html)", "Preview (md/html)").as_str()), Some("win.preview"));
+        view_section.append(Some(crate::tr!("Näytä/piilota tiedostopuu", "Show/hide sidebar").as_str()), Some("win.toggle-sidebar"));
+        view_section.append(Some(crate::tr!("Näytä/piilota minikartta", "Show/hide minimap").as_str()), Some("win.toggle-minimap"));
+        view_section.append(Some(crate::tr!("Vaihda: tiedosto / diff", "Toggle: file / diff").as_str()), Some("win.show-diff"));
+        view_section.append(Some(crate::tr!("Näytä muutos kursorin rivillä", "Show change at cursor").as_str()), Some("win.peek-change"));
+        view_section.append(Some(crate::tr!("Seuraava muutos", "Next change").as_str()), Some("win.next-change"));
+        view_section.append(Some(crate::tr!("Edellinen muutos", "Previous change").as_str()), Some("win.prev-change"));
+        view_section.append(Some(crate::tr!("Vaihda blame-tila", "Cycle blame mode").as_str()), Some("win.cycle-blame"));
+        view_section.append(Some(crate::tr!("Tyhjennä korostukset", "Clear highlights").as_str()), Some("win.clear-highlights"));
         menu.append_section(None, &view_section);
         let app_section = gio::Menu::new();
-        app_section.append(Some("Sulje välilehti"), Some("win.close-tab"));
-        app_section.append(Some("Lopeta"), Some("app.quit"));
+        app_section.append(Some(crate::tr!("Asetukset", "Settings").as_str()), Some("win.settings"));
+        app_section.append(Some(crate::tr!("Sulje välilehti", "Close tab").as_str()), Some("win.close-tab"));
+        app_section.append(Some(crate::tr!("Lopeta", "Quit").as_str()), Some("app.quit"));
         menu.append_section(None, &app_section);
 
         let menu_button = gtk::MenuButton::builder().label("☰").menu_model(&menu).build();
@@ -82,7 +85,7 @@ impl Win {
         window.set_titlebar(Some(&header));
 
         let search_entry = gtk::SearchEntry::builder()
-            .placeholder_text("Etsi (Enter = seuraava, Shift+Enter = edellinen)")
+            .placeholder_text(crate::tr!("Etsi (Enter = seuraava, Shift+Enter = edellinen)", "Find (Enter = next, Shift+Enter = previous)"))
             .width_chars(40)
             .build();
         let search_bar = gtk::SearchBar::builder().child(&search_entry).show_close_button(true).build();
@@ -97,7 +100,7 @@ impl Win {
             .vexpand(true)
             .build();
         let empty = gtk::Label::builder()
-            .label("Ctrl+P etsi tiedosto · Ctrl+N uusi välilehti")
+            .label(crate::tr!("Ctrl+P etsi tiedosto · Ctrl+N uusi välilehti", "Ctrl+P find file · Ctrl+Shift+F search project · Ctrl+N new tab"))
             .css_classes(["dim-label"])
             .build();
         let stack = gtk::Stack::new();
@@ -156,7 +159,7 @@ impl Win {
             })
         });
         // Sivupalkki: ylhäällä muutokset + tiedostopuu, alhaalla PR:t + historia (säädettävä jako)
-        let side_widget: Option<gtk::Widget> = sidebar.as_ref().map(|sb| match &history {
+        let side_widget: Option<gtk::Widget> = sidebar.as_ref().map(|sb| -> gtk::Widget { match &history {
             Some(h) => {
                 let p = gtk::Paned::builder()
                     .orientation(gtk::Orientation::Vertical)
@@ -177,6 +180,15 @@ impl Win {
                 p.upcast()
             }
             None => sb.widget.clone(),
+        }})
+        // Sivupalkki ei vaadi leveyttä: kapeana sisältö lyhenee ja leikkautuu oikealta
+        .map(|w| {
+            gtk::ScrolledWindow::builder()
+                .child(&w)
+                .hscrollbar_policy(gtk::PolicyType::External)
+                .vscrollbar_policy(gtk::PolicyType::Never)
+                .build()
+                .upcast()
         });
         match &side_widget {
             Some(side) => {
@@ -186,7 +198,9 @@ impl Win {
                     .end_child(&stack)
                     .position(250)
                     .resize_start_child(false)
-                    .shrink_start_child(false)
+                    // Sivupalkin saa kavennettua alle luonnollisen leveytensä (tekstit lyhenevät/leikkautuvat)
+                    .shrink_start_child(true)
+                    .shrink_end_child(false)
                     .vexpand(true)
                     .build();
                 vbox.append(&paned);
@@ -368,9 +382,9 @@ impl Win {
                 return glib::Propagation::Proceed;
             }
             let dialog = gtk::AlertDialog::builder()
-                .message("Tallentamattomia muutoksia")
+                .message(crate::tr!("Tallentamattomia muutoksia", "Unsaved changes"))
                 .detail(dirty.join(", "))
-                .buttons(["Peruuta", "Sulje tallentamatta"])
+                .buttons([crate::tr!("Peruuta", "Cancel"), crate::tr!("Sulje tallentamatta", "Close without saving")])
                 .cancel_button(0)
                 .default_button(0)
                 .modal(true)
@@ -424,7 +438,7 @@ impl Win {
             w.add_tab(tab);
         });
         self.add_action("open", |w| {
-            let dialog = gtk::FileDialog::builder().title("Avaa tiedosto").modal(true).build();
+            let dialog = gtk::FileDialog::builder().title(crate::tr!("Avaa tiedosto", "Open file")).modal(true).build();
             if let Some(dir) = w.dialog_dir() {
                 dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
             }
@@ -439,24 +453,40 @@ impl Win {
                 }
             });
         });
-        self.add_action("quick-open", |w| {
-            // Haun konteksti: ikkunan kansio, muuten nykyisen tiedoston repo tai hakemisto
-            let current = w.current_tab().and_then(|t| t.path.borrow().clone());
-            let base = w.root.clone().or_else(|| {
-                let p = current.as_ref()?;
-                crate::git::repo_root(p).or_else(|| p.parent().map(Path::to_path_buf))
-            });
-            let tabs: Vec<PathBuf> = w
-                .tabs
-                .borrow()
-                .iter()
-                .filter_map(|t| t.path.borrow().clone())
-                .filter(|p| Some(p) != current.as_ref())
-                .collect();
-            w.quick_open.show(base, tabs);
+        self.add_action("settings", |w| {
+            // Asetukset ovat tiedosto: luodaan pohjasta, jos puuttuu, ja avataan liitussa
+            let path = crate::config::config_path();
+            if !path.exists() {
+                let lang = if crate::i18n::is_en() { "language = \"en\"" } else { "language = \"fi\"" };
+                let template = include_str!("../../../../config.example.toml").replace("language = \"fi\"", lang);
+                let res = path.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&path, template));
+                if let Err(e) = res {
+                    return w.show_status(&format!("{}: {e}", path.display()));
+                }
+            }
+            if let Some(app) = w.app.upgrade() {
+                match app.open_path(path, None, None, None) {
+                    Ok(_) => w.show_status(&crate::tr!(
+                        "Asetukset tulevat voimaan, kun liitu käynnistetään uudelleen",
+                        "Settings take effect when liitu is restarted"
+                    )),
+                    Err(e) => w.show_status(&e),
+                }
+            }
+        });
+        self.add_action("quick-open", |w| w.show_quick_open(QuickMode::Files, ""));
+        self.add_action("goto-symbol", |w| w.show_quick_open(QuickMode::Files, "@"));
+        self.add_action("find-in-project", |w| {
+            // Valinta (yksi rivi) hakusanaksi
+            let sel = w
+                .current_tab()
+                .and_then(|t| t.buffer.selection_bounds().map(|(s, e)| t.buffer.text(&s, &e, false).to_string()))
+                .filter(|s| !s.contains('\n'))
+                .unwrap_or_default();
+            w.show_quick_open(QuickMode::Text, &sel);
         });
         self.add_action("open-folder", |w| {
-            let dialog = gtk::FileDialog::builder().title("Avaa kansio").modal(true).build();
+            let dialog = gtk::FileDialog::builder().title(crate::tr!("Avaa kansio", "Open folder")).modal(true).build();
             let w2 = Rc::downgrade(w);
             dialog.select_folder(Some(&w.window), gio::Cancellable::NONE, move |res| {
                 if let (Some(w), Ok(Some(path))) = (w2.upgrade(), res.map(|f| f.path())) {
@@ -495,7 +525,7 @@ impl Win {
             } else if t.is_html() {
                 w.open_html_preview(&t);
             } else {
-                w.show_status("Esikatselu toimii markdown- ja HTML-tiedostoille");
+                w.show_status(&crate::tr!("Esikatselu toimii markdown- ja HTML-tiedostoille", "Preview works for Markdown and HTML files"));
             }
         });
         self.add_action("toggle-sidebar", |w| {
@@ -516,7 +546,7 @@ impl Win {
             let path = t.path.borrow().clone();
             match path {
                 Some(p) => w.show_diff(p),
-                None => w.show_status("Tiedostoa ei ole tallennettu"),
+                None => w.show_status(&crate::tr!("Tiedostoa ei ole tallennettu", "The file has not been saved")),
             }
         });
         self.add_action("next-change", |w| w.goto_change(true));
@@ -524,7 +554,7 @@ impl Win {
         self.add_action("peek-change", |w| {
             if let Some(t) = w.current_tab() {
                 if !t.peek_change_at_cursor(false) {
-                    w.show_status("Tällä rivillä ei ole commitoimattomia muutoksia");
+                    w.show_status(&crate::tr!("Tällä rivillä ei ole commitoimattomia muutoksia", "No uncommitted changes on this line"));
                 }
             }
         });
@@ -565,7 +595,7 @@ impl Win {
             return;
         }
         if !t.goto_change(forward) {
-            self.show_status("Ei commitoimattomia muutoksia");
+            self.show_status(&crate::tr!("Ei commitoimattomia muutoksia", "No uncommitted changes"));
         }
     }
 
@@ -617,10 +647,46 @@ impl Win {
         });
     }
 
+    /// Demoskriptille: pikahaun valinnan siirto ja ponnahdusikkunoiden sulkeminen.
+    pub fn quick_open_step(&self, step: i32) {
+        self.quick_open.move_selection(step);
+    }
+
+    pub fn close_popovers(&self) {
+        self.quick_open.close();
+        if let Some(t) = self.current_tab() {
+            t.close_popover();
+        }
+    }
+
+    fn show_quick_open(&self, mode: QuickMode, initial: &str) {
+        // Haun konteksti: ikkunan kansio, muuten nykyisen tiedoston repo tai hakemisto
+        let tab = self.current_tab();
+        let current = tab.as_ref().and_then(|t| t.path.borrow().clone());
+        let base = self.root.clone().or_else(|| {
+            let p = current.as_ref()?;
+            crate::git::repo_root(p).or_else(|| p.parent().map(Path::to_path_buf))
+        });
+        let tabs: Vec<PathBuf> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| t.path.borrow().clone())
+            .filter(|p| Some(p) != current.as_ref())
+            .collect();
+        let cur = tab.map(|t| {
+            let (s, e) = t.buffer.bounds();
+            let lang = t.buffer.language().map(|l| l.id().to_string()).unwrap_or_default();
+            let path = t.path.borrow().as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            (t.buffer.text(&s, &e, false).to_string(), lang, path)
+        });
+        self.quick_open.show(mode, base, tabs, cur, initial);
+    }
+
     /// Avaa (tai päivittää) tiedoston commitoimattomat muutokset omaan välilehteen.
     pub fn show_diff(self: &Rc<Self>, path: PathBuf) {
         let Some(repo) = crate::git::repo_root(&path) else {
-            self.show_status("Tiedosto ei ole git-repossa");
+            self.show_status(&crate::tr!("Tiedosto ei ole git-repossa", "The file is not in a git repository"));
             return;
         };
         let existing = self.tabs.borrow().iter().find(|t| t.diff_of.borrow().as_deref() == Some(&path)).cloned();
@@ -657,15 +723,15 @@ impl Win {
         let iter = t.buffer.iter_at_mark(&t.buffer.get_insert());
         let col = t.view.visual_column(&iter) + 1;
         let pos = match t.buffer.selection_bounds() {
-            Some((s, e)) => format!("{} merkkiä valittu", e.offset() - s.offset()),
-            None => format!("Rivi {}, sarake {}", iter.line() + 1, col),
+            Some((s, e)) => crate::tr!("{} merkkiä valittu", "{} characters selected", e.offset() - s.offset()),
+            None => crate::tr!("Rivi {}, sarake {}", "Line {}, column {}", iter.line() + 1, col),
         };
         self.status_pos.set_text(&pos);
-        let lang = t.buffer.language().map(|l| l.name().to_string()).unwrap_or_else(|| "Teksti".into());
+        let lang = t.buffer.language().map(|l| l.name().to_string()).unwrap_or_else(|| crate::tr!("Teksti", "Text"));
         let indent = if t.view.is_insert_spaces_instead_of_tabs() {
-            format!("Välilyönnit {}", t.view.tab_width())
+            crate::tr!("Välilyönnit {}", "Spaces {}", t.view.tab_width())
         } else {
-            "Sarkaimet".to_string()
+            crate::tr!("Sarkaimet", "Tabs")
         };
         self.status_lang.set_text(&format!("{lang} · {indent}"));
         self.status_branch.set_text(&t.branch().map(|b| format!("⎇ {b}")).unwrap_or_default());
@@ -734,12 +800,12 @@ impl Win {
     fn load_tab(self: &Rc<Self>, path: PathBuf, guard: Option<Vec<PathBuf>>) -> Result<Rc<Tab>, String> {
         let text = match std::fs::metadata(&path) {
             Ok(m) if m.len() > MAX_FILE_SIZE => {
-                return Err(format!("{}: liian suuri ({} Mt)", path.display(), m.len() / 1_048_576));
+                return Err(crate::tr!("{}: liian suuri ({} Mt)", "{}: too large ({} MB)", path.display(), m.len() / 1_048_576));
             }
             Ok(_) => {
                 let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 String::from_utf8(bytes)
-                    .map_err(|_| format!("{}: ei UTF-8-tekstiä (binääritiedosto?)", path.display()))?
+                    .map_err(|_| crate::tr!("{}: ei UTF-8-tekstiä (binääritiedosto?)", "{}: not UTF-8 text (binary file?)", path.display()))?
             }
             // Uusi tiedosto: avataan tyhjänä, luodaan tallennettaessa.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -825,8 +891,8 @@ impl Win {
             return;
         }
         let dialog = gtk::AlertDialog::builder()
-            .message(format!("Tallennetaanko muutokset tiedostoon {}?", tab.display_name()))
-            .buttons(["Peruuta", "Hylkää", "Tallenna"])
+            .message(crate::tr!("Tallennetaanko muutokset tiedostoon {}?", "Save changes to {}?", tab.display_name()))
+            .buttons(["Peruuta", crate::trs!("Hylkää", "Discard"), crate::trs!("Tallenna", "Save")])
             .cancel_button(0)
             .default_button(2)
             .modal(true)
@@ -878,21 +944,21 @@ impl Win {
         add("copy-path", |w, t| {
             if let Some(p) = &*t.path.borrow() {
                 w.window.clipboard().set_text(&p.to_string_lossy());
-                w.show_status("Polku kopioitu");
+                w.show_status(&crate::tr!("Polku kopioitu", "Path copied"));
             }
         });
         label.insert_action_group("tab", Some(&group));
 
         let menu = gio::Menu::new();
         let s1 = gio::Menu::new();
-        s1.append(Some("Sulje"), Some("tab.close"));
-        s1.append(Some("Sulje muut"), Some("tab.close-others"));
-        s1.append(Some("Sulje oikealla olevat"), Some("tab.close-right"));
-        s1.append(Some("Sulje tallennetut"), Some("tab.close-saved"));
-        s1.append(Some("Sulje kaikki"), Some("tab.close-all"));
+        s1.append(Some(crate::tr!("Sulje", "Close").as_str()), Some("tab.close"));
+        s1.append(Some(crate::tr!("Sulje muut", "Close others").as_str()), Some("tab.close-others"));
+        s1.append(Some(crate::tr!("Sulje oikealla olevat", "Close to the right").as_str()), Some("tab.close-right"));
+        s1.append(Some(crate::tr!("Sulje tallennetut", "Close saved").as_str()), Some("tab.close-saved"));
+        s1.append(Some(crate::tr!("Sulje kaikki", "Close all").as_str()), Some("tab.close-all"));
         let s2 = gio::Menu::new();
-        s2.append(Some("Pidä auki"), Some("tab.keep-open"));
-        s2.append(Some("Kopioi polku"), Some("tab.copy-path"));
+        s2.append(Some(crate::tr!("Pidä auki", "Keep open").as_str()), Some("tab.keep-open"));
+        s2.append(Some(crate::tr!("Kopioi polku", "Copy path").as_str()), Some("tab.copy-path"));
         menu.append_section(None, &s1);
         menu.append_section(None, &s2);
         let popover = gtk::PopoverMenu::from_model(Some(&menu));
@@ -945,7 +1011,7 @@ impl Win {
             }
         }
         if kept > 0 {
-            self.show_status(&format!("{kept} tallentamatonta välilehteä jätettiin auki"));
+            self.show_status(&crate::tr!("{kept} tallentamatonta välilehteä jätettiin auki", "{kept} unsaved tabs were left open"));
         }
     }
 
@@ -962,7 +1028,7 @@ impl Win {
     fn save_current(self: &Rc<Self>, save_as: bool) {
         let Some(tab) = self.current_tab() else { return };
         if tab.diff_of.borrow().is_some() {
-            self.show_status("Muutosnäkymä on vain luku");
+            self.show_status(&crate::tr!("Muutosnäkymä on vain luku", "The changes view is read-only"));
             return;
         }
         if !save_as && tab.path.borrow().is_some() {
@@ -972,13 +1038,13 @@ impl Win {
                     if let Some(sb) = &self.sidebar {
                         sb.refresh();
                     }
-                    self.show_status(&format!("Tallennettu {}", tab.display_name()));
+                    self.show_status(&crate::tr!("Tallennettu {}", "Saved {}", tab.display_name()));
                 }
                 Err(e) => self.show_status(&e),
             }
             return;
         }
-        let dialog = gtk::FileDialog::builder().title("Tallenna nimellä").modal(true).build();
+        let dialog = gtk::FileDialog::builder().title(crate::tr!("Tallenna nimellä", "Save as")).modal(true).build();
         if let Some(dir) = self.dialog_dir() {
             dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
         }
@@ -992,7 +1058,7 @@ impl Win {
                 Ok(()) => {
                     t.after_path_change();
                     w.update_title();
-                    w.show_status(&format!("Tallennettu {}", t.display_name()));
+                    w.show_status(&crate::tr!("Tallennettu {}", "Saved {}", t.display_name()));
                 }
                 Err(e) => w.show_status(&e),
             }
@@ -1022,7 +1088,7 @@ impl Win {
 
     fn open_html_preview(&self, tab: &Tab) {
         let Some(path) = tab.path.borrow().clone() else {
-            self.show_status("Tallenna tiedosto ensin");
+            self.show_status(&crate::tr!("Tallenna tiedosto ensin", "Save the file first"));
             return;
         };
         if tab.buffer.is_modified() {
@@ -1034,8 +1100,8 @@ impl Win {
         let sibling = std::env::current_exe().ok().map(|e| e.with_file_name("liitu-html"));
         let exe = sibling.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("liitu-html"));
         match std::process::Command::new(&exe).arg(&path).spawn() {
-            Ok(_) => self.show_status("HTML-esikatselu avautuu omaan ikkunaan (päivittyy tallennettaessa)"),
-            Err(e) => self.show_status(&format!("liitu-html ei käynnistynyt: {e}")),
+            Ok(_) => self.show_status(&crate::tr!("HTML-esikatselu avautuu omaan ikkunaan (päivittyy tallennettaessa)", "HTML preview opens in its own window (updates on save)")),
+            Err(e) => self.show_status(&crate::tr!("liitu-html ei käynnistynyt: {e}", "liitu-html did not start: {e}")),
         }
     }
 

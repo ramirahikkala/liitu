@@ -35,9 +35,9 @@ impl BlameMode {
     }
     pub fn label(self) -> &'static str {
         match self {
-            BlameMode::Line => "Blame: nykyinen rivi",
-            BlameMode::All => "Blame: kaikki rivit",
-            BlameMode::Off => "Blame: pois",
+            BlameMode::Line => crate::trs!("Blame: nykyinen rivi", "Blame: current line"),
+            BlameMode::All => crate::trs!("Blame: kaikki rivit", "Blame: all lines"),
+            BlameMode::Off => crate::trs!("Blame: pois", "Blame: off"),
         }
     }
 }
@@ -103,7 +103,7 @@ mod view_imp {
                     }
                     Some(format!("{}, {} · {}", c.author, git::relative_time(c.time), summary))
                 }
-                None if mode == BlameMode::Line => Some("Ei commitoitu".into()),
+                None if mode == BlameMode::Line => Some(crate::tr!("Ei commitoitu", "Not committed")),
                 None => None,
             }
         }

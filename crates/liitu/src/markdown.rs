@@ -190,7 +190,7 @@ pub fn render(src: &str, buf: &gtk::TextBuffer) {
                 Tag::Strong => r.tags.push("strong".into()),
                 Tag::Strikethrough => r.tags.push("strike".into()),
                 Tag::Link { .. } => r.tags.push("link".into()),
-                Tag::Image { .. } => r.insert("[kuva: ", &["em"]),
+                Tag::Image { .. } => r.insert(crate::trs!("[kuva: ", "[image: "), &["em"]),
                 Tag::Table(_) => {
                     r.ensure_newlines(2);
                     r.table = Some(Vec::new());
