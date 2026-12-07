@@ -279,6 +279,8 @@ window.liitu label.liitu-badge {{ font-size: 0.8em; font-weight: 700; min-width:
 window.liitu notebook > header tab label.liitu-tab-changed {{ color: {git_modified}; }}
 window.liitu .liitu-changes-section {{ border-bottom: 1px solid @border; padding-bottom: 6px; }}
 window.liitu list.liitu-changes {{ background: transparent; color: @fg; }}
+window.liitu list.liitu-changes > row:selected {{ background: @selection; color: @fg; }}
+window.liitu list.liitu-changes > row:selected .liitu-change-dir {{ color: @dim; }}
 window.liitu list.liitu-changes > row {{ padding: 3px 10px; margin: 0 6px; border-radius: 5px; min-height: 22px; }}
 window.liitu list.liitu-changes > row:hover {{ background: alpha(@fg, 0.05); }}
 window.liitu .liitu-change-dir {{ color: @faint; font-size: 0.85em; }}

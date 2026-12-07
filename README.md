@@ -59,7 +59,7 @@ for chalk).
 - **Preview tabs** like VS Code: a single click in the tree, the changes list, the
   history or quick open reuses one italic preview tab, so tabs don't pile up. Editing the
   file, double-clicking it or choosing "Keep open" makes the tab permanent.
-- **Keyboard navigation** in the file tree and history: arrow keys move and preview the
+- **Keyboard navigation** in the file tree, the changes list and history: arrow keys move and preview the
   selected file or commit while focus stays in the list, Right/Left expand and collapse
   folders, Enter opens for good. Ctrl+Shift+E focuses the file tree.
 - **Tab menu** (right-click): close, close others, close to the right, close saved,

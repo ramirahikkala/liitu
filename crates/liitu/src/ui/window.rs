@@ -151,6 +151,14 @@ impl Win {
                         w.open_at_first_change(p);
                     }
                 }),
+                {
+                    let wc = wc4.clone();
+                    Rc::new(move |p: PathBuf| {
+                        if let Some(w) = wc.borrow().upgrade() {
+                            w.change_preview(p);
+                        }
+                    })
+                },
                 Rc::new(move |p: PathBuf| {
                     if let Some(w) = wc2.borrow().upgrade() {
                         w.show_diff(p);
@@ -620,11 +628,27 @@ impl Win {
         }
     }
 
-    /// Avaa tiedoston sellaisenaan ja vie kursorin ensimmäiseen muutokseen.
+    /// Enter / tuplaklikkaus muutoslistassa: pysyvä välilehti ensimmäisen muutoksen kohdalta.
     pub fn open_at_first_change(self: &Rc<Self>, path: PathBuf) {
+        match self.open_preview(path) {
+            Ok(tab) => {
+                tab.set_preview(false);
+                tab.jump_to_first_change();
+                tab.view.grab_focus();
+            }
+            Err(e) => self.show_status(&e),
+        }
+    }
+
+    /// Valinta muutoslistassa: esikatselu ensimmäisen muutoksen kohdalta, fokus jää listaan.
+    fn change_preview(self: &Rc<Self>, path: PathBuf) {
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
         match self.open_preview(path) {
             Ok(tab) => tab.jump_to_first_change(),
             Err(e) => self.show_status(&e),
+        }
+        if let Some(f) = focus {
+            f.grab_focus();
         }
     }
 
@@ -682,6 +706,12 @@ impl Win {
     /// Demoskriptille: pikahaun valinnan siirto ja ponnahdusikkunoiden sulkeminen.
     pub fn quick_open_step(&self, step: i32) {
         self.quick_open.move_selection(step);
+    }
+
+    pub fn change_select(&self, n: i32) {
+        if let Some(sb) = &self.sidebar {
+            sb.select_change(n);
+        }
     }
 
     pub fn tree_select(&self, pos: u32) {

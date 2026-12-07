@@ -60,8 +60,13 @@ struct State {
     changes_title: gtk::Label,
     changes_list: gtk::ListBox,
     on_open_change: Rc<dyn Fn(PathBuf)>,
+    on_preview_change: Rc<dyn Fn(PathBuf)>,
     on_diff: Rc<dyn Fn(PathBuf)>,
     refreshing: std::cell::Cell<bool>,
+    /// Viimeksi näytetty muutoslista: rakennetaan uudelleen vain, jos se muuttui
+    shown_changes: RefCell<Vec<(PathBuf, FileStatus)>>,
+    /// Valinnan palautus uudelleenrakennuksessa ei avaa tiedostoa
+    restoring: std::cell::Cell<bool>,
 }
 
 impl State {
@@ -110,10 +115,17 @@ impl State {
     }
 
     fn rebuild_changes(&self, entries: &[(PathBuf, FileStatus)]) {
+        let shown: Vec<_> = entries.iter().filter(|(p, _)| p.starts_with(&self.root)).collect();
+        let new: Vec<(PathBuf, FileStatus)> = shown.iter().map(|(p, s)| (p.clone(), *s)).collect();
+        if *self.shown_changes.borrow() == new {
+            return; // ei muutoksia: valinta ja fokus säilyvät
+        }
+        *self.shown_changes.borrow_mut() = new;
+        let selected = self.changes_list.selected_row().map(|r| r.widget_name().to_string());
+        let had_focus = self.changes_list.focus_child().is_some();
         while let Some(child) = self.changes_list.first_child() {
             self.changes_list.remove(&child);
         }
-        let shown: Vec<_> = entries.iter().filter(|(p, _)| p.starts_with(&self.root)).collect();
         self.changes_section.set_visible(!shown.is_empty());
         self.changes_title.set_text(&crate::tr!("MUUTOKSET  {}", "CHANGES  {}", shown.len()));
         let base = self.repo.as_deref().unwrap_or(&self.root);
@@ -140,6 +152,7 @@ impl State {
                 .label("±")
                 .tooltip_text(crate::tr!("Näytä diff", "Show diff"))
                 .css_classes(["flat", "liitu-diff-button"])
+                .focusable(false)
                 .build();
             let on_diff = self.on_diff.clone();
             let p = path.clone();
@@ -157,6 +170,23 @@ impl State {
             row.set_widget_name(&path.to_string_lossy());
             self.changes_list.append(&row);
         }
+        // Palautetaan valinta (ja fokus) samaan tiedostoon
+        if let Some(sel) = selected {
+            let mut c = self.changes_list.first_child();
+            while let Some(w) = c {
+                c = w.next_sibling();
+                if let Some(row) = w.downcast_ref::<gtk::ListBoxRow>() {
+                    if row.widget_name() == sel.as_str() {
+                        self.restoring.set(true);
+                        self.changes_list.select_row(Some(row));
+                        self.restoring.set(false);
+                        if had_focus {
+                            row.grab_focus();
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -173,6 +203,14 @@ impl Sidebar {
         if let Some(sel) = self.list.model().and_downcast::<gtk::SingleSelection>() {
             sel.set_selected(pos);
             self.list.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
+        }
+    }
+
+    /// Demoskriptille: valitse muutoslistan rivi ja fokusoi se.
+    pub fn select_change(&self, n: i32) {
+        if let Some(row) = self.state.changes_list.row_at_index(n) {
+            row.grab_focus();
+            self.state.changes_list.select_row(Some(&row));
         }
     }
 
@@ -205,12 +243,13 @@ pub fn build(
     on_preview: Rc<dyn Fn(PathBuf)>,
     on_open: Rc<dyn Fn(PathBuf)>,
     on_open_change: Rc<dyn Fn(PathBuf)>,
+    on_preview_change: Rc<dyn Fn(PathBuf)>,
     on_diff: Rc<dyn Fn(PathBuf)>,
 ) -> Sidebar {
     let changes_title = gtk::Label::builder().xalign(0.0).css_classes(["liitu-tree-title"]).build();
     let changes_list = gtk::ListBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .activate_on_single_click(true)
+        .selection_mode(gtk::SelectionMode::Single)
+        .activate_on_single_click(false)
         .css_classes(["liitu-changes"])
         .build();
     let changes_scroller = gtk::ScrolledWindow::builder()
@@ -235,8 +274,25 @@ pub fn build(
         changes_title,
         changes_list: changes_list.clone(),
         on_open_change,
+        on_preview_change,
         on_diff,
         refreshing: std::cell::Cell::new(false),
+        shown_changes: RefCell::new(Vec::new()),
+        restoring: std::cell::Cell::new(false),
+    });
+    // Valinta (klikkaus tai nuolet) → esikatselu, fokus jää listaan; Enter/tuplaklikkaus → pysyvä
+    let st = Rc::downgrade(&state);
+    changes_list.connect_row_selected(move |_, row| {
+        let (Some(st), Some(row)) = (st.upgrade(), row) else { return };
+        if st.restoring.get() {
+            return;
+        }
+        let path = PathBuf::from(row.widget_name().as_str());
+        if path.is_file() {
+            (st.on_preview_change)(path);
+        } else {
+            (st.on_diff)(path);
+        }
     });
     let st = Rc::downgrade(&state);
     changes_list.connect_row_activated(move |_, row| {
