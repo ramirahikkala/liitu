@@ -28,7 +28,10 @@ fn command_for(base: &Path, query: &str) -> Command {
     let icase = smart_case(query);
     if crate::git::repo_root_of_dir(base).is_some() {
         let mut c = Command::new("git");
-        c.arg("-C").arg(base).args(["grep", "-n", "-I", "--untracked", "--no-color", "-F"]);
+        c.arg("-C").arg(base).args(["grep", "-n", "-I", "--no-color", "-F"]);
+        // Alimoduulien sisältö mukaan (git ei salli --untracked samaan aikaan)
+        let has_submodules = crate::git::repo_root_of_dir(base).is_some_and(|r| r.join(".gitmodules").exists());
+        c.arg(if has_submodules { "--recurse-submodules" } else { "--untracked" });
         if icase {
             c.arg("-i");
         }

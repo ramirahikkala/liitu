@@ -46,6 +46,8 @@ pub enum FileStatus {
     Renamed,
     Untracked,
     Conflict,
+    /// Alimoduulin commit eroaa siitä, mihin pääprojekti osoittaa
+    Submodule,
 }
 
 impl FileStatus {
@@ -57,11 +59,12 @@ impl FileStatus {
             FileStatus::Renamed => "R",
             FileStatus::Untracked => "U",
             FileStatus::Conflict => "!",
+            FileStatus::Submodule => "S",
         }
     }
     pub fn css_class(self) -> &'static str {
         match self {
-            FileStatus::Modified | FileStatus::Renamed => "liitu-git-modified",
+            FileStatus::Modified | FileStatus::Renamed | FileStatus::Submodule => "liitu-git-modified",
             FileStatus::Added | FileStatus::Untracked => "liitu-git-added",
             FileStatus::Deleted | FileStatus::Conflict => "liitu-git-deleted",
         }
@@ -74,12 +77,51 @@ impl FileStatus {
             FileStatus::Renamed => crate::trs!("nimetty uudelleen", "renamed"),
             FileStatus::Untracked => crate::trs!("uusi, ei gitissä", "new, untracked"),
             FileStatus::Conflict => crate::trs!("konflikti", "conflict"),
+            FileStatus::Submodule => crate::trs!("alimoduulissa uusia committeja", "submodule has new commits"),
         }
     }
 }
 
 /// Commitoimattomat tiedostot (työpuu + index verrattuna HEADiin). Avaimet absoluuttisia.
 pub fn status(root: &Path) -> Result<Vec<(PathBuf, FileStatus)>, String> {
+    status_depth(root, 0)
+}
+
+fn is_submodule(path: &Path) -> bool {
+    path.is_dir() && path.join(".git").exists()
+}
+
+/// Alimoduulit avataan: niiden muutetut tiedostot omina riveinään, ja alimoduuli itse
+/// vain, jos sen commit on vaihtunut (pelkkä commitoimaton sisältö ei tee omaa riviä).
+fn status_depth(root: &Path, depth: usize) -> Result<Vec<(PathBuf, FileStatus)>, String> {
+    let mut result = Vec::new();
+    for (path, st) in status_flat(root)? {
+        if depth < 4 && st != FileStatus::Untracked && is_submodule(&path) {
+            if let Ok(inner) = status_depth(&path, depth + 1) {
+                result.extend(inner);
+            }
+            if submodule_commit_changed(root, &path) {
+                result.push((path, FileStatus::Submodule));
+            }
+        } else {
+            result.push((path, st));
+        }
+    }
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
+}
+
+fn submodule_commit_changed(root: &Path, sub: &Path) -> bool {
+    let Some(rel) = rel(root, sub) else { return false };
+    // --quiet: paluuarvo 1, jos eroa; dirty-sisältö ei lasketa
+    git(root)
+        .args(["diff", "--quiet", "--ignore-submodules=dirty", "HEAD", "--"])
+        .arg(&rel)
+        .status()
+        .is_ok_and(|s| s.code() == Some(1))
+}
+
+fn status_flat(root: &Path) -> Result<Vec<(PathBuf, FileStatus)>, String> {
     let out = git(root)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
         .output()
@@ -120,7 +162,7 @@ pub fn parse_status(root: &Path, s: &str) -> Vec<(PathBuf, FileStatus)> {
 pub fn diff_text(root: &Path, path: &Path) -> Result<String, String> {
     let rel = rel(root, path).ok_or(crate::tr!("ei repon sisällä", "not inside the repository"))?;
     let out = git(root)
-        .args(["diff", "--no-color", "--no-ext-diff", "HEAD", "--"])
+        .args(["diff", "--no-color", "--no-ext-diff", "--submodule=log", "HEAD", "--"])
         .arg(&rel)
         .output()
         .map_err(|e| e.to_string())?;
@@ -433,6 +475,45 @@ mod tests {
             }
             assert_eq!(lines.concat(), head, "head={head:?} cur={cur:?}");
         }
+    }
+
+    #[test]
+    fn expands_submodules() {
+        let d = tempfile::tempdir().unwrap();
+        let sh = |dir: &Path, args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ok.status.success(), "{args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+        };
+        let lib = d.path().join("lib");
+        let app = d.path().join("app");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        sh(&lib, &["init", "-q"]);
+        std::fs::write(lib.join("a.txt"), "1\n").unwrap();
+        sh(&lib, &["add", "."]);
+        sh(&lib, &["commit", "-qm", "lib"]);
+        sh(&app, &["init", "-q"]);
+        sh(&app, &["submodule", "add", "-q", lib.to_str().unwrap(), "sub"]);
+        sh(&app, &["commit", "-qm", "app"]);
+        let sub = app.join("sub");
+
+        // Vain commitoimaton sisältö: tiedosto näkyy, alimoduulirivi ei
+        std::fs::write(sub.join("a.txt"), "2\n").unwrap();
+        let s = status(&app).unwrap();
+        assert_eq!(s, vec![(sub.join("a.txt"), FileStatus::Modified)]);
+
+        // Uusi commit alimoduulissa: S-rivi, diff näyttää commitin otsikon
+        sh(&sub, &["commit", "-qam", "Uusi ominaisuus"]);
+        let s = status(&app).unwrap();
+        assert_eq!(s, vec![(sub.clone(), FileStatus::Submodule)]);
+        assert!(diff_text(&app, &sub).unwrap().contains("Uusi ominaisuus"));
+        assert_eq!(repo_root(&sub.join("a.txt")), Some(sub.clone()));
     }
 
     #[test]

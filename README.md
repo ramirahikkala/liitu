@@ -26,6 +26,10 @@ for chalk).
 - **Changed files**: a CHANGES list in the sidebar, M/U/A/D badges in the file tree and
   a yellow tab title when the file has uncommitted edits. Ctrl+Alt+D toggles between the
   file and its diff.
+- **Submodules**: changed files inside submodules are listed like any other file and are
+  compared with the submodule's own HEAD. If a submodule has commits that the parent
+  project doesn't point to yet, it gets an `S` row; clicking it lists those commits.
+  Quick open and search in project include submodule files.
 - **History graph**: commits from all branches with lanes, merges, branch and tag labels.
   Click a commit to see its contents.
 - **Pull requests**: open PRs from GitHub (`gh`) or Azure DevOps (`az repos`), detected

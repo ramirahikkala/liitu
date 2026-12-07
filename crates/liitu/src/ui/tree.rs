@@ -242,8 +242,8 @@ pub fn build(
     changes_list.connect_row_activated(move |_, row| {
         if let Some(st) = st.upgrade() {
             let path = PathBuf::from(row.widget_name().as_str());
-            // Poistettua tiedostoa ei voi avata: näytetään diff
-            if path.exists() {
+            // Poistettua tiedostoa tai alimoduulia (hakemisto) ei voi avata: näytetään diff
+            if path.is_file() {
                 (st.on_open_change)(path);
             } else {
                 (st.on_diff)(path);

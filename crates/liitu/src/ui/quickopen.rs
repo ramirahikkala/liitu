@@ -35,24 +35,18 @@ const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", "__pycache__", ".
 /// Tiedostot hakemiston alta suhteellisina polkuina.
 pub fn list_files(base: &Path) -> Vec<String> {
     if crate::git::repo_root_of_dir(base).is_some() {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(base)
-            .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        if let Ok(out) = out {
-            if out.status.success() {
-                let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                    .split('\0')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect();
-                files.sort();
-                files.dedup();
-                return files;
-            }
+        // Seuratut tiedostot alimoduuleineen + seuraamattomat (git ei salli molempia yhdessä kutsussa)
+        let run = |args: &[&str]| -> Option<Vec<String>> {
+            let out = Command::new("git").arg("-C").arg(base).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+            out.status.success().then(|| {
+                String::from_utf8_lossy(&out.stdout).split('\0').filter(|s| !s.is_empty()).map(String::from).collect()
+            })
+        };
+        if let Some(mut files) = run(&["ls-files", "-z", "--cached", "--recurse-submodules"]) {
+            files.extend(run(&["ls-files", "-z", "--others", "--exclude-standard"]).unwrap_or_default());
+            files.sort();
+            files.dedup();
+            return files;
         }
     }
     let mut files = Vec::new();
