@@ -1,0 +1,373 @@
+//! Git-tiedot editorille: rivien muutostila HEADiin verrattuna ja rivikohtainen
+//! blame. Käyttää `git`-komentoa (ei libgit2:ta), ajetaan taustasäikeessä.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineStatus {
+    #[default]
+    Unchanged,
+    Added,
+    Modified,
+    /// Rivejä poistettu tämän rivin yläpuolelta.
+    DeletedAbove,
+}
+
+#[derive(Debug)]
+pub struct Commit {
+    pub author: String,
+    pub summary: String,
+    pub time: i64,
+}
+
+/// Blame rivi kerrallaan (indeksi 0 = rivi 1). `None` = ei vielä commitoitu.
+pub type Blame = Vec<Option<Arc<Commit>>>;
+
+/// Repon juuri, jos tiedosto on git-repossa. Ei aja prosessia.
+pub fn repo_root(path: &Path) -> Option<PathBuf> {
+    path.ancestors().skip(1).find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// Repon juuri hakemistolle (hakemisto itse mukaan lukien).
+pub fn repo_root_of_dir(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflict,
+}
+
+impl FileStatus {
+    pub fn letter(self) -> &'static str {
+        match self {
+            FileStatus::Modified => "M",
+            FileStatus::Added => "A",
+            FileStatus::Deleted => "D",
+            FileStatus::Renamed => "R",
+            FileStatus::Untracked => "U",
+            FileStatus::Conflict => "!",
+        }
+    }
+    pub fn css_class(self) -> &'static str {
+        match self {
+            FileStatus::Modified | FileStatus::Renamed => "liitu-git-modified",
+            FileStatus::Added | FileStatus::Untracked => "liitu-git-added",
+            FileStatus::Deleted | FileStatus::Conflict => "liitu-git-deleted",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            FileStatus::Modified => "muutettu",
+            FileStatus::Added => "lisätty",
+            FileStatus::Deleted => "poistettu",
+            FileStatus::Renamed => "nimetty uudelleen",
+            FileStatus::Untracked => "uusi, ei gitissä",
+            FileStatus::Conflict => "konflikti",
+        }
+    }
+}
+
+/// Commitoimattomat tiedostot (työpuu + index verrattuna HEADiin). Avaimet absoluuttisia.
+pub fn status(root: &Path) -> Result<Vec<(PathBuf, FileStatus)>, String> {
+    let out = git(root)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("git status epäonnistui".into());
+    }
+    Ok(parse_status(root, &String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn parse_status(root: &Path, s: &str) -> Vec<(PathBuf, FileStatus)> {
+    let mut result = Vec::new();
+    let mut entries = s.split('\0');
+    while let Some(e) = entries.next() {
+        if e.len() < 4 {
+            continue;
+        }
+        let (x, y) = (e.as_bytes()[0], e.as_bytes()[1]);
+        let path = &e[3..];
+        let st = match (x, y) {
+            (b'?', b'?') => FileStatus::Untracked,
+            (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => FileStatus::Conflict,
+            (b'R', _) | (b'C', _) => {
+                entries.next(); // alkuperäinen nimi
+                FileStatus::Renamed
+            }
+            (b'D', _) | (_, b'D') => FileStatus::Deleted,
+            (b'A', _) => FileStatus::Added,
+            _ => FileStatus::Modified,
+        };
+        result.push((root.join(path), st));
+    }
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    result
+}
+
+/// Unified diff HEADiin verrattuna. Uudelle (seuraamattomalle) tiedostolle koko sisältö lisäyksenä.
+pub fn diff_text(root: &Path, path: &Path) -> Result<String, String> {
+    let rel = rel(root, path).ok_or("ei repon sisällä")?;
+    let out = git(root)
+        .args(["diff", "--no-color", "--no-ext-diff", "HEAD", "--"])
+        .arg(&rel)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !text.is_empty() {
+        return Ok(text);
+    }
+    // Seuraamaton tai repo ilman committeja
+    let out = git(root)
+        .args(["diff", "--no-color", "--no-ext-diff", "--no-index", "--", "/dev/null"])
+        .arg(&rel)
+        .output()
+        .map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Yksi muutoslohko: uudet rivit `new_start..new_start+new_len` (0-pohjainen) korvasivat
+/// HEADin rivit `old`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hunk {
+    pub new_start: usize,
+    pub new_len: usize,
+    pub old: Vec<String>,
+}
+
+/// Nykyinen haara `.git/HEAD`-tiedostosta (tukee myös worktree-`.git`-tiedostoa).
+pub fn branch(root: &Path) -> Option<String> {
+    let dot_git = root.join(".git");
+    let git_dir = if dot_git.is_file() {
+        let s = std::fs::read_to_string(&dot_git).ok()?;
+        let p = PathBuf::from(s.strip_prefix("gitdir:")?.trim());
+        if p.is_absolute() { p } else { root.join(p) }
+    } else {
+        dot_git
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    match head.trim().strip_prefix("ref: refs/heads/") {
+        Some(b) => Some(b.to_string()),
+        None => Some(head.trim().chars().take(8).collect()),
+    }
+}
+
+fn rel(root: &Path, path: &Path) -> Option<String> {
+    Some(path.strip_prefix(root).ok()?.to_string_lossy().into_owned())
+}
+
+fn git(root: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(root).env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null()).stderr(Stdio::null());
+    c
+}
+
+/// Tiedoston sisältö HEADissa. `Ok(None)` = tiedosto ei ole HEADissa (uusi).
+pub fn head_content(root: &Path, path: &Path) -> Result<Option<String>, String> {
+    let rel = rel(root, path).ok_or("ei repon sisällä")?;
+    let out = git(root).arg("show").arg(format!("HEAD:./{rel}")).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+    } else {
+        // Ei HEADia (tyhjä repo) tai tiedosto ei ole commitoitu
+        Ok(None)
+    }
+}
+
+/// `git blame` puskurin nykyiselle sisällölle (`--contents -`).
+pub fn blame(root: &Path, path: &Path, contents: &str) -> Result<Blame, String> {
+    let rel = rel(root, path).ok_or("ei repon sisällä")?;
+    let mut child = git(root)
+        .args(["blame", "--porcelain", "--contents", "-", "--"])
+        .arg(&rel)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().expect("stdin piped");
+    let data = contents.to_owned();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(data.as_bytes());
+    });
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let _ = writer.join();
+    if !out.status.success() {
+        return Err("git blame epäonnistui (tiedosto ei ole repossa?)".into());
+    }
+    Ok(parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn parse_porcelain(s: &str) -> Blame {
+    let mut commits: HashMap<String, (String, String, i64)> = HashMap::new();
+    let mut shared: HashMap<String, Arc<Commit>> = HashMap::new();
+    let mut result: Vec<(usize, String)> = Vec::new();
+    let mut lines = s.lines();
+    while let Some(header) = lines.next() {
+        let mut parts = header.split(' ');
+        let (Some(sha), Some(_orig), Some(final_line)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if sha.len() < 40 {
+            continue;
+        }
+        let Ok(final_line) = final_line.parse::<usize>() else { continue };
+        let entry = commits.entry(sha.to_string()).or_default();
+        for l in lines.by_ref() {
+            if l.starts_with('\t') {
+                break;
+            }
+            if let Some(v) = l.strip_prefix("author ") {
+                entry.0 = v.to_string();
+            } else if let Some(v) = l.strip_prefix("summary ") {
+                entry.1 = v.to_string();
+            } else if let Some(v) = l.strip_prefix("author-time ") {
+                entry.2 = v.parse().unwrap_or(0);
+            }
+        }
+        result.push((final_line, sha.to_string()));
+    }
+    let max = result.iter().map(|(l, _)| *l).max().unwrap_or(0);
+    let mut blame: Blame = vec![None; max];
+    for (line, sha) in result {
+        if sha.bytes().all(|b| b == b'0') || line == 0 {
+            continue;
+        }
+        let c = shared
+            .entry(sha.clone())
+            .or_insert_with(|| {
+                let (author, summary, time) = commits.get(&sha).cloned().unwrap_or_default();
+                Arc::new(Commit { author, summary, time })
+            })
+            .clone();
+        blame[line - 1] = Some(c);
+    }
+    blame
+}
+
+/// Rivikohtainen tila (indeksi 0 = rivi 1) ja muutoslohkot. `head = None`: koko tiedosto on uusi.
+pub fn line_status(head: Option<&str>, current: &str) -> (Vec<LineStatus>, Vec<Hunk>) {
+    let n = current.split('\n').count();
+    let Some(head) = head else {
+        let hunks = vec![Hunk { new_start: 0, new_len: n, old: Vec::new() }];
+        return (vec![LineStatus::Added; n], hunks);
+    };
+    let mut status = vec![LineStatus::Unchanged; n];
+    let mut hunks = Vec::new();
+    let diff = similar::TextDiff::configure()
+        .timeout(Duration::from_millis(100))
+        .diff_lines(head, current);
+    let old_lines: Vec<&str> = head.split_inclusive('\n').collect();
+    for op in diff.ops() {
+        let new = op.new_range();
+        let old = op.old_range();
+        match op.tag() {
+            similar::DiffTag::Equal => continue,
+            similar::DiffTag::Insert => status[new.clone()].fill(LineStatus::Added),
+            similar::DiffTag::Replace => status[new.clone()].fill(LineStatus::Modified),
+            similar::DiffTag::Delete => {
+                let i = new.start.min(n - 1);
+                if status[i] == LineStatus::Unchanged {
+                    status[i] = LineStatus::DeletedAbove;
+                }
+            }
+        }
+        let old_text = old_lines
+            .get(old.clone())
+            .unwrap_or(&[])
+            .iter()
+            .map(|l| l.trim_end_matches('\n').to_string())
+            .collect();
+        let start = if new.is_empty() { new.start.min(n - 1) } else { new.start };
+        hunks.push(Hunk { new_start: start, new_len: new.len().max(1), old: old_text });
+    }
+    (status, hunks)
+}
+
+/// "3 pv sitten" jne.
+pub fn relative_time(t: i64) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(t);
+    let d = (now - t).max(0);
+    match d {
+        0..60 => "juuri nyt".into(),
+        60..3600 => format!("{} min sitten", d / 60),
+        3600..86400 => format!("{} t sitten", d / 3600),
+        86400..2_592_000 => format!("{} pv sitten", d / 86400),
+        2_592_000..31_536_000 => format!("{} kk sitten", d / 2_592_000),
+        _ => format!("{} v sitten", d / 31_536_000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_for_edits() {
+        let head = "a\nb\nc\nd\n";
+        let cur = "a\nB\nc\nnew\nd\n";
+        let (s, hunks) = line_status(Some(head), cur);
+        assert_eq!(hunks[0].old, vec!["b".to_string()]);
+        assert_eq!(s[0], LineStatus::Unchanged);
+        assert_eq!(s[1], LineStatus::Modified);
+        assert_eq!(s[3], LineStatus::Added);
+        let (s, hunks) = line_status(Some(head), "a\nd\n");
+        assert_eq!(s[1], LineStatus::DeletedAbove);
+        assert_eq!(hunks[0].old, vec!["b".to_string(), "c".to_string()]);
+        assert!(line_status(None, "x\ny").0.iter().all(|s| *s == LineStatus::Added));
+    }
+
+    #[test]
+    fn parses_porcelain() {
+        let sha = "1".repeat(40);
+        let zero = "0".repeat(40);
+        let out = format!(
+            "{sha} 1 1 2\nauthor Rami\nauthor-time 1700000000\nsummary Eka commit\nfilename a\n\tline1\n\
+             {sha} 2 2\n\tline2\n\
+             {zero} 3 3 1\nauthor Not Committed Yet\nsummary Version of a from -\nfilename a\n\tline3\n"
+        );
+        let b = parse_porcelain(&out);
+        assert_eq!(b.len(), 3);
+        assert_eq!(b[0].as_ref().unwrap().summary, "Eka commit");
+        assert!(Arc::ptr_eq(b[0].as_ref().unwrap(), b[1].as_ref().unwrap()));
+        assert!(b[2].is_none());
+    }
+
+    #[test]
+    fn blame_and_head_in_real_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let run = |args: &[&str]| {
+            assert!(Command::new("git").arg("-C").arg(&root).args(args).output().unwrap().status.success());
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("f.txt"), "yksi\nkaksi\n").unwrap();
+        run(&["add", "."]);
+        run(&["-c", "user.name=Testi", "-c", "user.email=t@e", "commit", "-qm", "Alku"]);
+        let f = root.join("f.txt");
+        assert_eq!(repo_root(&f).as_deref(), Some(root.as_path()));
+        assert_eq!(branch(&root).as_deref(), Some("main"));
+        assert_eq!(head_content(&root, &f).unwrap().as_deref(), Some("yksi\nkaksi\n"));
+        std::fs::write(root.join("uusi.txt"), "x\n").unwrap();
+        std::fs::write(&f, "yksi\nmuutettu\n").unwrap();
+        let st = status(&root).unwrap();
+        assert_eq!(st, vec![(f.clone(), FileStatus::Modified), (root.join("uusi.txt"), FileStatus::Untracked)]);
+        assert!(diff_text(&root, &f).unwrap().contains("-kaksi\n+muutettu"));
+        assert!(diff_text(&root, &root.join("uusi.txt")).unwrap().contains("+x"));
+        assert_eq!(repo_root_of_dir(&root).as_deref(), Some(root.as_path()));
+        let b = blame(&root, &f, "yksi\nUUSI\nkaksi\n").unwrap();
+        assert_eq!(b[0].as_ref().unwrap().author, "Testi");
+        assert!(b[1].is_none());
+        assert_eq!(b[2].as_ref().unwrap().summary, "Alku");
+    }
+}

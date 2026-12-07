@@ -1,8 +1,11 @@
 //! `~/.config/liitu/config.toml`
 //!
 //! ```toml
-//! theme = "dark"        # "dark" | "light" | "auto"
+//! theme = "dark"        # "dark" (Liitutaulu) | "light" (Paperi) | "auto"
 //! font_size = 11
+//! font_family = "JetBrains Mono"
+//! blame = "line"        # "line" | "all" | "off"
+//! minimap = true
 //!
 //! [[remote]]
 //! name = "devenv"
@@ -23,6 +26,13 @@ pub struct Config {
     pub theme: Option<String>,
     #[serde(default)]
     pub font_size: Option<f64>,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    /// "line" | "all" | "off"
+    #[serde(default)]
+    pub blame: Option<String>,
+    #[serde(default)]
+    pub minimap: Option<bool>,
     #[serde(default)]
     pub remote: Vec<RemoteConfig>,
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use super::tab::Tab;
+use super::tab::{Tab, TabOptions};
 use super::App;
 
 const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
@@ -20,13 +20,16 @@ pub struct Win {
     notebook: gtk::Notebook,
     stack: gtk::Stack,
     tabs: RefCell<Vec<Rc<Tab>>>,
-    sidebar: Option<gtk::Widget>,
+    sidebar: Option<super::tree::Sidebar>,
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     search_settings: sourceview5::SearchSettings,
     status: gtk::Label,
-    status_revealer: gtk::Revealer,
+    status_pos: gtk::Label,
+    status_lang: gtk::Label,
+    status_branch: gtk::Label,
     status_gen: Rc<Cell<u64>>,
+    minimap: Cell<bool>,
     force_close: Cell<bool>,
     untitled_counter: Cell<u32>,
 }
@@ -51,6 +54,10 @@ impl Win {
         view_section.append(Some("Etsi"), Some("win.find"));
         view_section.append(Some("Esikatselu (md/html)"), Some("win.preview"));
         view_section.append(Some("Näytä/piilota tiedostopuu"), Some("win.toggle-sidebar"));
+        view_section.append(Some("Näytä/piilota minikartta"), Some("win.toggle-minimap"));
+        view_section.append(Some("Näytä commitoimattomat muutokset"), Some("win.show-diff"));
+        view_section.append(Some("Näytä muutos kursorin rivillä"), Some("win.peek-change"));
+        view_section.append(Some("Vaihda blame-tila"), Some("win.cycle-blame"));
         view_section.append(Some("Tyhjennä korostukset"), Some("win.clear-highlights"));
         menu.append_section(None, &view_section);
         let app_section = gio::Menu::new();
@@ -86,24 +93,39 @@ impl Win {
         stack.add_named(&empty, Some("empty"));
         stack.add_named(&notebook, Some("tabs"));
 
-        let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
-        status.add_css_class("liitu-status");
-        let status_revealer = gtk::Revealer::builder()
-            .child(&status)
-            .transition_type(gtk::RevealerTransitionType::SlideUp)
+        // Tilarivi: viesti | rivi ja sarake | kieli | git-haara
+        let status = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["liitu-status-msg"])
             .build();
+        let status_pos = gtk::Label::new(None);
+        let status_lang = gtk::Label::new(None);
+        let status_branch = gtk::Label::builder().css_classes(["liitu-branch"]).build();
+        let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+        statusbar.add_css_class("liitu-statusbar");
+        statusbar.append(&status);
+        statusbar.append(&status_pos);
+        statusbar.append(&status_lang);
+        statusbar.append(&status_branch);
 
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
         vbox.append(&search_bar);
 
         let win_cell: Rc<RefCell<Weak<Win>>> = Rc::new(RefCell::new(Weak::new()));
         let sidebar = root.as_ref().map(|r| {
-            let wc = win_cell.clone();
+            let (wc, wc2) = (win_cell.clone(), win_cell.clone());
             super::tree::build(
                 r,
                 Rc::new(move |p: PathBuf| {
                     if let Some(w) = wc.borrow().upgrade() {
                         w.open_from_tree(p);
+                    }
+                }),
+                Rc::new(move |p: PathBuf| {
+                    if let Some(w) = wc2.borrow().upgrade() {
+                        w.show_diff(p);
                     }
                 }),
             )
@@ -112,7 +134,7 @@ impl Win {
             Some(sb) => {
                 let paned = gtk::Paned::builder()
                     .orientation(gtk::Orientation::Horizontal)
-                    .start_child(sb)
+                    .start_child(&sb.widget)
                     .end_child(&stack)
                     .position(250)
                     .resize_start_child(false)
@@ -126,8 +148,9 @@ impl Win {
                 vbox.append(&stack);
             }
         }
-        vbox.append(&status_revealer);
+        vbox.append(&statusbar);
         window.set_child(Some(&vbox));
+        window.add_css_class("liitu");
 
         let win = Rc::new(Win {
             app: Rc::downgrade(app),
@@ -141,13 +164,27 @@ impl Win {
             search_entry,
             search_settings,
             status,
-            status_revealer,
+            status_pos,
+            status_lang,
+            status_branch,
             status_gen: Rc::new(Cell::new(0)),
+            minimap: Cell::new(app.minimap_default()),
             force_close: Cell::new(false),
             untitled_counter: Cell::new(0),
         });
         *win_cell.borrow_mut() = Rc::downgrade(&win);
         win.connect_signals();
+        // Git-tila päivittyy myös itsestään, kun ikkuna on aktiivinen
+        let weak = Rc::downgrade(&win);
+        glib::timeout_add_local(Duration::from_secs(5), move || {
+            let Some(w) = weak.upgrade() else { return glib::ControlFlow::Break };
+            if w.window.is_active() {
+                if let Some(sb) = &w.sidebar {
+                    sb.refresh();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
         win.add_actions();
         win.update_title();
         win
@@ -159,6 +196,10 @@ impl Win {
             if let Some(w) = w.upgrade() {
                 let tab = w.tabs.borrow().iter().find(|t| t.root.upcast_ref::<gtk::Widget>() == page).cloned();
                 w.update_title_for(tab.as_deref());
+                w.update_statusbar_for(tab.as_deref());
+                if let Some(t) = &tab {
+                    t.git_refresh();
+                }
                 if let Some(t) = tab {
                     if w.search_bar.is_search_mode() {
                         t.search_context(&w.search_settings);
@@ -266,6 +307,15 @@ impl Win {
             });
             glib::Propagation::Stop
         });
+        // Fokus takaisin ikkunaan: käyttäjä on voinut commitoida terminaalissa
+        let w = Rc::downgrade(self);
+        self.window.connect_is_active_notify(move |win| {
+            if win.is_active() {
+                if let Some(w) = w.upgrade() {
+                    w.refresh_git();
+                }
+            }
+        });
         let w = Rc::downgrade(self);
         self.window.connect_destroy(move |_| {
             if let Some(w) = w.upgrade() {
@@ -291,7 +341,7 @@ impl Win {
         self.add_action("new-tab", |w| {
             let n = w.untitled_counter.get() + 1;
             w.untitled_counter.set(n);
-            let tab = Tab::new(None, "", w.scheme().as_ref(), n);
+            let tab = Tab::new(None, "", &w.tab_options(), n);
             w.add_tab(tab);
         });
         self.add_action("open", |w| {
@@ -355,7 +405,36 @@ impl Win {
         });
         self.add_action("toggle-sidebar", |w| {
             if let Some(sb) = &w.sidebar {
-                sb.set_visible(!sb.is_visible());
+                sb.widget.set_visible(!sb.widget.is_visible());
+            }
+        });
+        self.add_action("show-diff", |w| {
+            let Some(t) = w.current_tab() else { return };
+            let target = t.diff_of.borrow().clone().or_else(|| t.path.borrow().clone());
+            match target {
+                Some(p) => w.show_diff(p),
+                None => w.show_status("Tiedostoa ei ole tallennettu"),
+            }
+        });
+        self.add_action("peek-change", |w| {
+            if let Some(t) = w.current_tab() {
+                if !t.peek_change_at_cursor() {
+                    w.show_status("Tällä rivillä ei ole commitoimattomia muutoksia");
+                }
+            }
+        });
+        self.add_action("cycle-blame", |w| {
+            if let Some(app) = w.app.upgrade() {
+                let mode = app.blame_mode.get().next();
+                app.set_blame_mode(mode);
+                w.show_status(mode.label());
+            }
+        });
+        self.add_action("toggle-minimap", |w| {
+            let visible = !w.minimap.get();
+            w.minimap.set(visible);
+            for t in w.tabs.borrow().iter() {
+                t.set_minimap(visible);
             }
         });
         self.add_action("clear-highlights", |w| {
@@ -365,8 +444,83 @@ impl Win {
         });
     }
 
-    pub fn scheme(&self) -> Option<sourceview5::StyleScheme> {
-        self.app.upgrade().and_then(|a| a.scheme.borrow().clone())
+    fn tab_options(&self) -> TabOptions {
+        let app = self.app.upgrade();
+        TabOptions {
+            scheme: app.as_ref().and_then(|a| a.scheme.borrow().clone()),
+            palette: app.as_ref().map(|a| a.palette).unwrap_or(&super::theme::LIITUTAULU),
+            blame_mode: app.as_ref().map(|a| a.blame_mode.get()).unwrap_or_default(),
+            minimap: self.minimap.get(),
+        }
+    }
+
+    fn refresh_git(&self) {
+        if let Some(t) = self.current_tab() {
+            t.git_refresh();
+        }
+        if let Some(sb) = &self.sidebar {
+            sb.refresh();
+        }
+    }
+
+    /// Avaa (tai päivittää) tiedoston commitoimattomat muutokset omaan välilehteen.
+    pub fn show_diff(self: &Rc<Self>, path: PathBuf) {
+        let Some(repo) = crate::git::repo_root(&path) else {
+            self.show_status("Tiedosto ei ole git-repossa");
+            return;
+        };
+        let existing = self.tabs.borrow().iter().find(|t| t.diff_of.borrow().as_deref() == Some(&path)).cloned();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let p = path.clone();
+            let Ok(res) = gio::spawn_blocking(move || crate::git::diff_text(&repo, &p)).await else { return };
+            let Some(w) = weak.upgrade() else { return };
+            let diff = match res {
+                Ok(d) => d,
+                Err(e) => return w.show_status(&e),
+            };
+            match existing {
+                Some(t) => {
+                    t.set_diff_text(&diff);
+                    w.focus_tab(&t);
+                }
+                None => {
+                    let tab = Tab::new(None, "", &w.tab_options(), 0);
+                    tab.make_diff_view(path, &diff);
+                    w.add_tab(tab);
+                }
+            }
+        });
+    }
+
+    fn update_statusbar_for(&self, tab: Option<&Tab>) {
+        let Some(t) = tab else {
+            self.status_pos.set_text("");
+            self.status_lang.set_text("");
+            self.status_branch.set_text("");
+            return;
+        };
+        let iter = t.buffer.iter_at_mark(&t.buffer.get_insert());
+        let col = t.view.visual_column(&iter) + 1;
+        let pos = match t.buffer.selection_bounds() {
+            Some((s, e)) => format!("{} merkkiä valittu", e.offset() - s.offset()),
+            None => format!("Rivi {}, sarake {}", iter.line() + 1, col),
+        };
+        self.status_pos.set_text(&pos);
+        let lang = t.buffer.language().map(|l| l.name().to_string()).unwrap_or_else(|| "Teksti".into());
+        let indent = if t.view.is_insert_spaces_instead_of_tabs() {
+            format!("Välilyönnit {}", t.view.tab_width())
+        } else {
+            "Sarkaimet".to_string()
+        };
+        self.status_lang.set_text(&format!("{lang} · {indent}"));
+        self.status_branch.set_text(&t.branch().map(|b| format!("⎇ {b}")).unwrap_or_default());
+    }
+
+    pub fn set_blame_mode(&self, mode: super::gitview::BlameMode) {
+        for t in self.tabs.borrow().iter() {
+            t.set_blame_mode(mode);
+        }
     }
 
     fn dialog_dir(&self) -> Option<PathBuf> {
@@ -422,7 +576,7 @@ impl Win {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let tab = Tab::new(Some(path), &text, self.scheme().as_ref(), 0);
+        let tab = Tab::new(Some(path), &text, &self.tab_options(), 0);
         *tab.guard.borrow_mut() = guard;
         self.add_tab(tab.clone());
         Ok(tab)
@@ -441,6 +595,17 @@ impl Win {
         tab.close_button.connect_clicked(move |_| {
             if let (Some(w), Some(t)) = (w.upgrade(), t.upgrade()) {
                 w.close_tab(&t);
+            }
+        });
+        let (w, t) = (Rc::downgrade(self), Rc::downgrade(&tab));
+        tab.buffer.connect_mark_set(move |buf, _, mark| {
+            if mark != &buf.get_insert() && mark.name().as_deref() != Some("selection_bound") {
+                return;
+            }
+            if let (Some(w), Some(t)) = (w.upgrade(), t.upgrade()) {
+                if w.current_tab().is_some_and(|c| Rc::ptr_eq(&c, &t)) {
+                    w.update_statusbar_for(Some(&t));
+                }
             }
         });
         let (w, t) = (Rc::downgrade(self), Rc::downgrade(&tab));
@@ -499,9 +664,19 @@ impl Win {
 
     fn save_current(self: &Rc<Self>, save_as: bool) {
         let Some(tab) = self.current_tab() else { return };
+        if tab.diff_of.borrow().is_some() {
+            self.show_status("Muutosnäkymä on vain luku");
+            return;
+        }
         if !save_as && tab.path.borrow().is_some() {
             match tab.save() {
-                Ok(()) => self.show_status(&format!("Tallennettu {}", tab.display_name())),
+                Ok(()) => {
+                    tab.git_refresh();
+                    if let Some(sb) = &self.sidebar {
+                        sb.refresh();
+                    }
+                    self.show_status(&format!("Tallennettu {}", tab.display_name()));
+                }
                 Err(e) => self.show_status(&e),
             }
             return;
@@ -518,6 +693,7 @@ impl Win {
             t.set_path(path);
             match t.save() {
                 Ok(()) => {
+                    t.after_path_change();
                     w.update_title();
                     w.show_status(&format!("Tallennettu {}", t.display_name()));
                 }
@@ -568,13 +744,12 @@ impl Win {
 
     pub fn show_status(&self, msg: &str) {
         self.status.set_text(msg);
-        self.status_revealer.set_reveal_child(true);
         let generation = self.status_gen.get() + 1;
         self.status_gen.set(generation);
-        let (rev, current) = (self.status_revealer.clone(), self.status_gen.clone());
-        glib::timeout_add_local_once(Duration::from_secs(5), move || {
+        let (label, current) = (self.status.clone(), self.status_gen.clone());
+        glib::timeout_add_local_once(Duration::from_secs(6), move || {
             if current.get() == generation {
-                rev.set_reveal_child(false);
+                label.set_text("");
             }
         });
     }

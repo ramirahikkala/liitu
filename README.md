@@ -4,6 +4,28 @@ Nopea tekstieditori Linuxille. Rust + GTK4 + GtkSourceView 5. Ei AI-plugareita,
 mutta AI-työkalut (esim. Claude Code) voivat ohjata sitä MCP:n kautta: avata
 tiedostoja, korostaa koodialueita ja lukea, mitä käyttäjä on valinnut.
 
+![Liitutaulu-teema](docs/liitutaulu.png)
+
+## Ominaisuudet
+
+- **Ilme:** *Liitutaulu* (tumma, oletus) ja *Paperi* (vaalea). Sama paletti värittää
+  editorin, välilehdet, puun ja tilarivin.
+- **Minikartta** oikeassa reunassa: koko tiedosto pienoiskoossa, liukusäädin näyttää
+  näkyvän alueen. Klikkaa tai vedä siirtyäksesi.
+- **Git-muutokset rivinumeroiden vieressä:** vihreä = uusi rivi, keltainen = muutettu,
+  punainen viiva = rivejä poistettu. Päivittyy kirjoittaessa (verrataan HEADiin).
+  Klikkaa palkkia (tai Ctrl+Alt+C) → näet, mitä riveillä oli ennen.
+- **Blame:** himmeästi rivin perässä tekijä, aika ja viimeisen commitin otsikko.
+  Oletuksena kursorin rivillä; Ctrl+Alt+B vaihtaa: kaikki rivit / pois / nykyinen.
+- **Muutetut tiedostot:** sivupalkin MUUTOKSET-lista, puussa värit ja M/U/A/D-merkit
+  (kansioissa piste), välilehden nimi keltaisena, jos tiedostossa on commitoimatonta.
+  Muutoslistan klikkaus tai Ctrl+Alt+D avaa tiedoston diffin omaan välilehteen.
+- **Esikatselu:** markdown natiivisti viereen, HTML omaan ikkunaan.
+
+| Paperi + blame kaikilla riveillä | Commitoimattomat muutokset |
+|---|---|
+| ![Paperi](docs/paperi.png) | ![Muutokset](docs/muutokset.png) |
+
 ## Käyttö
 
 ```
@@ -25,7 +47,10 @@ Editori sammuu, kun viimeinen ikkuna suljetaan. Loki: `$XDG_RUNTIME_DIR/liitu/li
 | Ctrl+W / Ctrl+Q | sulje välilehti / lopeta |
 | Ctrl+F, Enter, Shift+Enter | etsi, seuraava, edellinen |
 | Ctrl+Shift+V | esikatselu: markdown viereen, HTML omaan ikkunaan |
-| Ctrl+B | tiedostopuu näkyviin/piiloon |
+| Ctrl+B / Ctrl+Shift+M | tiedostopuu / minikartta näkyviin tai piiloon |
+| Ctrl+Alt+D | tiedoston commitoimattomat muutokset (diff) |
+| Ctrl+Alt+C | muutos kursorin rivillä (sama kuin muutospalkin klikkaus) |
+| Ctrl+Alt+B | blame: nykyinen rivi → kaikki rivit → pois |
 | Ctrl+PgUp / Ctrl+PgDn | edellinen / seuraava välilehti |
 | Esc (editorissa) | poista korostukset |
 
@@ -110,7 +135,9 @@ crates/liitu/src/
   server.rs     socket-kuuntelijat (säikeet → GTK:n pääsäie)
   mcp.rs        MCP-silta
   markdown.rs   natiivi markdown-esikatselu (pulldown-cmark → GtkTextView)
-  ui/           GTK: sovellus, ikkuna, välilehti, tiedostopuu
+  git.rs        git status / blame / diff ja rivien muutostila (similar-crate)
+  ui/           GTK: sovellus, ikkuna, välilehti, sivupalkki,
+                theme.rs (paletit → värimaailma + CSS), gitview.rs (blame ja muutospalkit)
 crates/liitu-html/  HTML-esikatselu omana prosessinaan (WebKitGTK), jotta
                     liitu ei linkitä WebKitiä
 ```
@@ -125,6 +152,8 @@ crates/liitu-html/  HTML-esikatselu omana prosessinaan (WebKitGTK), jotta
 ## Tunnetut rajoitukset
 
 - Ei korvaa-toimintoa, siirry riville -toimintoa eikä ulkoisten muutosten tunnistusta vielä.
+- Git-tila päivittyy avattaessa, tallennettaessa, ikkunan saadessa fokuksen ja 5 s välein
+  (muutoslista), ei tiedostojärjestelmän muutosten perusteella.
 - Markdown-esikatselu ei näytä kuvia eikä vieritä editorin mukana.
 - Teema valitaan käynnistyksessä (`theme`-asetus); GTK 4.14 ei seuraa työpöydän tummaa tilaa itse.
 - Rajatarkistuksen ja tiedoston lukemisen välissä on pieni aikaikkuna (TOCTOU), jossa

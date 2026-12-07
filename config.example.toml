@@ -1,8 +1,12 @@
 # ~/.config/liitu/config.toml
 
-# "dark" | "light" | "auto" (auto: GTK-teeman nimen / GTK_THEME:n perusteella)
+# "dark" (Liitutaulu) | "light" (Paperi) | "auto" (GTK-teeman mukaan)
 theme = "dark"
 font_size = 11
+# font_family = "JetBrains Mono"
+# Blame rivin perässä: "line" (kursorin rivi) | "all" | "off"
+blame = "line"
+minimap = true
 
 # Yksi merkintä per kontti. Editori luo socketin hakemistoon
 # socket_dir/liitu.sock; devenv liittää hakemiston konttiin polkuun /run/liitu.

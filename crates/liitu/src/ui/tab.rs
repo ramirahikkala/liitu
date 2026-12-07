@@ -8,7 +8,29 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use super::gitview::{BlameMode, DiffRenderer, LiituView};
+use super::theme::{rgba, Palette};
+use crate::git;
 use crate::paths::canonicalize_lenient;
+
+/// Asetukset, jotka ikkuna antaa uudelle välilehdelle.
+pub struct TabOptions {
+    pub scheme: Option<sourceview5::StyleScheme>,
+    pub palette: &'static Palette,
+    pub blame_mode: BlameMode,
+    pub minimap: bool,
+}
+
+/// Git-tila välilehdelle: HEAD-versio välimuistissa, jotta muutosmerkit voidaan
+/// laskea jokaisen näppäilyn jälkeen ilman git-prosessia.
+#[derive(Default)]
+struct GitState {
+    root: Option<PathBuf>,
+    head: Option<String>,
+    head_loaded: bool,
+    branch: Option<String>,
+    generation: u64,
+}
 
 const HL_CATEGORY: &str = "liitu-highlight";
 /// Yksi korostus voi kattaa enintään näin monta riviä.
@@ -25,7 +47,7 @@ pub struct Tab {
     /// Sallitut juuret, jos tiedosto avattiin kontista. Tarkistetaan uudelleen tallennettaessa.
     pub guard: RefCell<Option<Vec<PathBuf>>>,
     pub buffer: sourceview5::Buffer,
-    pub view: sourceview5::View,
+    pub view: LiituView,
     /// Notebookin sivu.
     pub root: gtk::Box,
     pub label: gtk::Label,
@@ -37,6 +59,15 @@ pub struct Tab {
     preview: RefCell<Option<Preview>>,
     search: RefCell<Option<sourceview5::SearchContext>>,
     untitled_no: Cell<u32>,
+    map_box: gtk::Box,
+    diff: DiffRenderer,
+    hunks: RefCell<Vec<git::Hunk>>,
+    palette: &'static Palette,
+    /// Diff-välilehti: näytettävä nimi ja tiedosto, jonka muutoksia se näyttää.
+    pub diff_of: RefCell<Option<PathBuf>>,
+    git: RefCell<GitState>,
+    diff_timer: RefCell<Option<glib::SourceId>>,
+    blame_timer: RefCell<Option<glib::SourceId>>,
 }
 
 pub fn guess_language(path: Option<&Path>, text: &str) -> Option<sourceview5::Language> {
@@ -68,12 +99,12 @@ impl Tab {
     pub fn new(
         path: Option<PathBuf>,
         text: &str,
-        scheme: Option<&sourceview5::StyleScheme>,
+        opts: &TabOptions,
         untitled_no: u32,
     ) -> Rc<Tab> {
         let buffer = sourceview5::Buffer::new(None::<&gtk::TextTagTable>);
         buffer.set_highlight_matching_brackets(true);
-        if let Some(s) = scheme {
+        if let Some(s) = &opts.scheme {
             buffer.set_style_scheme(Some(s));
         }
         if let Some(lang) = guess_language(path.as_deref(), text) {
@@ -85,7 +116,9 @@ impl Tab {
         buffer.set_modified(false);
         buffer.place_cursor(&buffer.start_iter());
 
-        let view = sourceview5::View::with_buffer(&buffer);
+        let view = LiituView::new(&buffer);
+        view.set_blame_mode(opts.blame_mode);
+        view.set_blame_color(rgba(opts.palette.faint));
         view.set_show_line_numbers(true);
         view.set_highlight_current_line(true);
         view.set_auto_indent(true);
@@ -94,18 +127,36 @@ impl Tab {
         view.set_tab_width(4);
         view.set_insert_spaces_instead_of_tabs(!uses_tabs(text));
         view.set_monospace(true);
-        view.set_left_margin(6);
+        view.set_left_margin(8);
         view.set_bottom_margin(200);
         view.add_css_class("liitu-editor");
 
+        // Muutospalkit rivinumeroiden ja tekstin väliin
+        let p = opts.palette;
+        let diff = DiffRenderer::new([rgba(p.git_added), rgba(p.git_modified), rgba(p.git_deleted)]);
+        ViewExt::gutter(&view, gtk::TextWindowType::Left).insert(&diff, -10);
+
+        // Minikartta korvaa pystyvierityspalkin (vieritys toimii edelleen)
         let scroller = gtk::ScrolledWindow::builder()
             .child(&view)
             .hexpand(true)
             .vexpand(true)
+            .vscrollbar_policy(gtk::PolicyType::External)
             .build();
+        let map = sourceview5::Map::new();
+        map.set_view(&view);
+        map.add_css_class("liitu-map");
+        let map_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        map_box.add_css_class("liitu-map-box");
+        map_box.append(&map);
+        map_box.set_visible(opts.minimap);
+        let editor_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        editor_box.append(&scroller);
+        editor_box.append(&map_box);
+
         let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .start_child(&scroller)
+            .start_child(&editor_box)
             .resize_start_child(true)
             .shrink_start_child(false)
             .vexpand(true)
@@ -135,7 +186,9 @@ impl Tab {
 
         // Korostus rivimerkinnöillä: värittää koko rivin (myös tyhjät) ja seuraa muokkauksia.
         let hl_attrs = sourceview5::MarkAttributes::new();
-        hl_attrs.set_background(&gtk::gdk::RGBA::new(1.0, 0.75, 0.0, 0.22));
+        let mut hl = rgba(p.accent);
+        hl.set_alpha(if p.dark { 0.16 } else { 0.22 });
+        hl_attrs.set_background(&hl);
         view.set_mark_attributes(HL_CATEGORY, &hl_attrs, 10);
 
         let label = gtk::Label::new(None);
@@ -158,6 +211,41 @@ impl Tab {
             preview: RefCell::new(None),
             search: RefCell::new(None),
             untitled_no: Cell::new(untitled_no),
+            map_box,
+            diff,
+            hunks: RefCell::new(Vec::new()),
+            palette: opts.palette,
+            diff_of: RefCell::new(None),
+            git: RefCell::new(GitState::default()),
+            diff_timer: RefCell::new(None),
+            blame_timer: RefCell::new(None),
+        });
+
+        // Klikkaus muutospalkkiin: näytä, mitä riveillä oli ennen
+        let weak = Rc::downgrade(&tab);
+        tab.diff.connect_activate_line(move |line, area| {
+            if let Some(t) = weak.upgrade() {
+                t.show_hunk_popover(line, area);
+            }
+        });
+
+        // Git: muutosmerkit päivittyvät kirjoittaessa, blame hieman viiveellä
+        let weak = Rc::downgrade(&tab);
+        tab.buffer.connect_changed(move |_| {
+            if let Some(t) = weak.upgrade() {
+                t.schedule_git_update();
+            }
+        });
+        // Kursorin rivin blame piirretään uudelleen, kun kursori liikkuu
+        let weak = tab.view.downgrade();
+        tab.buffer.connect_mark_set(move |buf, _, mark| {
+            if mark == &buf.get_insert() {
+                if let Some(v) = weak.upgrade() {
+                    if v.blame_mode() == BlameMode::Line {
+                        v.queue_draw();
+                    }
+                }
+            }
         });
 
         let weak = Rc::downgrade(&tab);
@@ -181,10 +269,237 @@ impl Tab {
         });
         tab.view.add_controller(keys);
         tab.update_label();
+        tab.git_refresh();
         tab
     }
 
+    /// Muuttaa välilehden vain luku -tilaiseksi diff-näkymäksi.
+    pub fn make_diff_view(&self, of: PathBuf, diff: &str) {
+        *self.diff_of.borrow_mut() = Some(of);
+        let lm = sourceview5::LanguageManager::default();
+        self.buffer.set_language(lm.language("diff").as_ref());
+        self.set_diff_text(diff);
+        self.view.set_editable(false);
+        self.view.set_blame_mode(BlameMode::Off);
+        self.update_label();
+    }
+
+    pub fn set_diff_text(&self, diff: &str) {
+        let text = if diff.trim().is_empty() { "Ei commitoimattomia muutoksia." } else { diff };
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text(text);
+        self.buffer.end_irreversible_action();
+        self.buffer.set_modified(false);
+        self.buffer.place_cursor(&self.buffer.start_iter());
+    }
+
+    pub fn set_minimap(&self, visible: bool) {
+        self.map_box.set_visible(visible);
+    }
+
+    pub fn set_blame_mode(&self, mode: BlameMode) {
+        self.view.set_blame_mode(mode);
+    }
+
+    pub fn branch(&self) -> Option<String> {
+        self.git.borrow().branch.clone()
+    }
+
+    fn text(&self) -> String {
+        let (s, e) = self.buffer.bounds();
+        self.buffer.text(&s, &e, true).to_string()
+    }
+
+    /// Lukee HEAD-version ja blamen uudelleen (avattaessa, tallennettaessa,
+    /// ikkunan saadessa fokuksen – käyttäjä on voinut commitoida terminaalissa).
+    pub fn git_refresh(self: &Rc<Self>) {
+        let Some(path) = self.path.borrow().clone() else { return };
+        let Some(root) = git::repo_root(&path) else {
+            *self.git.borrow_mut() = GitState::default();
+            self.diff.set_status(Vec::new());
+            self.view.set_blame(None);
+            return;
+        };
+        let generation = {
+            let mut g = self.git.borrow_mut();
+            g.root = Some(root.clone());
+            g.branch = git::branch(&root);
+            g.generation += 1;
+            g.generation
+        };
+        let text = self.text();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let job = gio::spawn_blocking(move || {
+                let head = git::head_content(&root, &path).ok().flatten();
+                let blame = git::blame(&root, &path, &text).ok();
+                (head, blame)
+            });
+            let Ok((head, blame)) = job.await else { return };
+            let Some(t) = weak.upgrade() else { return };
+            if t.git.borrow().generation != generation {
+                return; // uudempi päivitys on jo menossa
+            }
+            {
+                let mut g = t.git.borrow_mut();
+                g.head = head;
+                g.head_loaded = true;
+            }
+            t.update_diff();
+            t.view.set_blame(blame);
+        });
+    }
+
+    fn update_diff(&self) {
+        let g = self.git.borrow();
+        if g.root.is_none() || !g.head_loaded {
+            return;
+        }
+        let (status, hunks) = git::line_status(g.head.as_deref(), &self.text());
+        drop(g);
+        let changed = !hunks.is_empty();
+        self.diff.set_status(status);
+        *self.hunks.borrow_mut() = hunks;
+        // Välilehden nimi värjätään, jos tiedostossa on commitoimattomia muutoksia
+        if changed {
+            self.label.add_css_class("liitu-tab-changed");
+        } else {
+            self.label.remove_css_class("liitu-tab-changed");
+        }
+    }
+
+    /// Ponnahdusikkuna: muutoslohkon vanha sisältö (HEAD) klikatun rivin kohdalla.
+    fn show_hunk_popover(&self, line: u32, area: gtk::gdk::Rectangle) {
+        let line = line as usize;
+        let hunks = self.hunks.borrow();
+        let Some(h) = hunks.iter().find(|h| line >= h.new_start && line < h.new_start + h.new_len) else {
+            return;
+        };
+        let p = self.palette;
+        let esc = |s: &str| glib::markup_escape_text(s).to_string();
+        let mut markup = String::new();
+        let (first, last) = (h.new_start + 1, h.new_start + h.new_len);
+        let range = if first == last { format!("rivi {first}") } else { format!("rivit {first}–{last}") };
+        if h.old.is_empty() {
+            markup.push_str(&format!("<span foreground=\"{}\">Uutta: {range}</span>", p.git_added));
+        } else {
+            let what = if self.diff_status_at(line) == git::LineStatus::DeletedAbove {
+                "Poistettu tämän rivin yläpuolelta"
+            } else {
+                "Ennen muutosta"
+            };
+            markup.push_str(&format!("<span foreground=\"{}\">{what} ({range}):</span>\n", p.dim));
+            const MAX: usize = 40;
+            for l in h.old.iter().take(MAX) {
+                markup.push_str(&format!("<span foreground=\"{}\">- {}</span>\n", p.git_deleted, esc(l)));
+            }
+            if h.old.len() > MAX {
+                markup.push_str(&format!("<span foreground=\"{}\">… {} riviä lisää</span>", p.dim, h.old.len() - MAX));
+            }
+        }
+        let label = gtk::Label::builder()
+            .use_markup(true)
+            .label(markup.trim_end())
+            .xalign(0.0)
+            .selectable(true)
+            .css_classes(["liitu-hunk"])
+            .build();
+        let scroller = gtk::ScrolledWindow::builder()
+            .child(&label)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .max_content_height(500)
+            .max_content_width(900)
+            .build();
+        let popover = gtk::Popover::builder()
+            .child(&scroller)
+            .position(gtk::PositionType::Right)
+            .has_arrow(true)
+            .build();
+        popover.set_parent(&self.diff);
+        popover.set_pointing_to(Some(&area));
+        popover.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        popover.popup();
+    }
+
+    /// Sama ponnahdusikkuna näppäimistöltä: kursorin rivin muutos. false = rivillä ei muutosta.
+    pub fn peek_change_at_cursor(&self) -> bool {
+        let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let line = iter.line() as usize;
+        let in_hunk = self.hunks.borrow().iter().any(|h| line >= h.new_start && line < h.new_start + h.new_len);
+        if !in_hunk {
+            return false;
+        }
+        let (y, h) = self.view.line_yrange(&iter);
+        let (_, wy) = self.view.buffer_to_window_coords(gtk::TextWindowType::Widget, 0, y);
+        let point = self
+            .view
+            .compute_point(&self.diff, &gtk::graphene::Point::new(0.0, wy as f32))
+            .map(|p| p.y() as i32)
+            .unwrap_or(wy);
+        let area = gtk::gdk::Rectangle::new(0, point, self.diff.width().max(1), h.max(1));
+        self.show_hunk_popover(line as u32, area);
+        true
+    }
+
+    fn diff_status_at(&self, line: usize) -> git::LineStatus {
+        self.diff.imp_status(line)
+    }
+
+    fn schedule_git_update(self: &Rc<Self>) {
+        if self.git.borrow().root.is_none() {
+            return;
+        }
+        if let Some(id) = self.diff_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            if let Some(t) = weak.upgrade() {
+                t.diff_timer.borrow_mut().take();
+                t.update_diff();
+            }
+        });
+        *self.diff_timer.borrow_mut() = Some(id);
+
+        if let Some(id) = self.blame_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(900), move || {
+            if let Some(t) = weak.upgrade() {
+                t.blame_timer.borrow_mut().take();
+                t.refresh_blame();
+            }
+        });
+        *self.blame_timer.borrow_mut() = Some(id);
+    }
+
+    fn refresh_blame(self: &Rc<Self>) {
+        let (Some(path), Some(root)) = (self.path.borrow().clone(), self.git.borrow().root.clone()) else {
+            return;
+        };
+        let generation = self.git.borrow().generation;
+        let text = self.text();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let job = gio::spawn_blocking(move || git::blame(&root, &path, &text).ok());
+            let Ok(blame) = job.await else { return };
+            let Some(t) = weak.upgrade() else { return };
+            if t.git.borrow().generation == generation {
+                t.view.set_blame(blame);
+            }
+        });
+    }
+
     pub fn display_name(&self) -> String {
+        if let Some(p) = &*self.diff_of.borrow() {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            return format!("{name} (muutokset)");
+        }
         match &*self.path.borrow() {
             Some(p) => p
                 .file_name()
@@ -335,6 +650,11 @@ impl Tab {
         self.update_label();
     }
 
+    /// Kun tiedosto tallennettiin uuteen paikkaan, git-tila haetaan uudelleen.
+    pub fn after_path_change(self: &Rc<Self>) {
+        self.git_refresh();
+    }
+
     fn language_id(&self) -> Option<String> {
         self.buffer.language().map(|l| l.id().to_string())
     }
@@ -397,6 +717,7 @@ impl Tab {
             .hexpand(true)
             .vexpand(true)
             .build();
+        scroller.add_css_class("liitu-preview-box");
         self.paned.set_end_child(Some(&scroller));
         let width = self.paned.width();
         self.paned.set_position(if width > 0 { width / 2 } else { 550 });

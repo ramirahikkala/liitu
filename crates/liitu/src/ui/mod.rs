@@ -1,6 +1,8 @@
 //! Editoriprosessi (`liitu --server`): GTK-sovellus + socket-kuuntelijat.
 
+mod gitview;
 mod tab;
+mod theme;
 mod tree;
 mod window;
 
@@ -18,7 +20,9 @@ use crate::config::Config;
 use crate::paths::Origin;
 use crate::protocol::{Request, Response};
 use crate::server::{self, BindError, Incoming};
+use gitview::BlameMode;
 use tab::Tab;
+use theme::Palette;
 use window::Win;
 
 /// Valinnan teksti rajataan get_staten vastauksessa.
@@ -28,6 +32,8 @@ pub struct App {
     pub gtk_app: gtk::Application,
     windows: RefCell<Vec<Rc<Win>>>,
     pub scheme: RefCell<Option<sourceview5::StyleScheme>>,
+    pub palette: &'static Palette,
+    pub blame_mode: std::cell::Cell<BlameMode>,
     config: Config,
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
     started: Instant,
@@ -55,6 +61,17 @@ impl App {
         // Ensimmäinen ikkuna pitää sovelluksen elossa; hold-varausta ei enää tarvita.
         self.hold.borrow_mut().take();
         win
+    }
+
+    pub fn minimap_default(&self) -> bool {
+        self.config.minimap.unwrap_or(true)
+    }
+
+    pub fn set_blame_mode(&self, mode: BlameMode) {
+        self.blame_mode.set(mode);
+        for w in self.windows.borrow().iter() {
+            w.set_blame_mode(mode);
+        }
     }
 
     pub fn remove_window(&self, win: &Win) {
@@ -246,37 +263,28 @@ fn screenshot(window: &gtk::ApplicationWindow, out: &Path) -> Result<(), String>
     texture.save_to_png(out).map_err(|e| e.to_string())
 }
 
-fn pick_scheme(config: &Config) -> Option<sourceview5::StyleScheme> {
-    let settings = gtk::Settings::default()?;
-    let dark = match config.theme.as_deref() {
-        Some("dark") => true,
-        Some("light") => false,
-        _ => {
-            settings.is_gtk_application_prefer_dark_theme()
-                || settings.gtk_theme_name().is_some_and(|n| n.to_lowercase().contains("dark"))
-                || std::env::var("GTK_THEME").is_ok_and(|t| t.to_lowercase().contains("dark"))
-        }
+fn pick_palette(config: &Config) -> &'static Palette {
+    let light = match config.theme.as_deref() {
+        Some("light") => true,
+        Some("auto") => gtk::Settings::default().is_some_and(|s| {
+            !s.is_gtk_application_prefer_dark_theme()
+                && !s.gtk_theme_name().is_some_and(|n| n.to_lowercase().contains("dark"))
+        }),
+        _ => false, // oletus: Liitutaulu
     };
-    if dark {
-        settings.set_gtk_application_prefer_dark_theme(true);
-    }
-    let sm = sourceview5::StyleSchemeManager::default();
-    let names: &[&str] = if dark { &["Adwaita-dark", "oblivion", "classic-dark"] } else { &["Adwaita", "classic"] };
-    names.iter().find_map(|n| sm.scheme(n))
+    if light { &theme::PAPERI } else { &theme::LIITUTAULU }
 }
 
-fn load_css(config: &Config) {
+/// Teema: GTK:n tumma/vaalea pohja, oma CSS ja GtkSourceView-värimaailma samasta paletista.
+fn apply_theme(config: &Config, palette: &Palette) -> Option<sourceview5::StyleScheme> {
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(palette.dark);
+    }
     let size = config.font_size.unwrap_or(11.0).clamp(6.0, 48.0);
-    let css = format!(
-        "textview.liitu-editor {{ font-family: monospace; font-size: {size}pt; }}
-         textview.liitu-preview {{ font-size: {size}pt; }}
-         .liitu-note {{ padding: 6px 10px; background: alpha(#ffbe00, 0.22); }}
-         .liitu-status {{ padding: 4px 10px; }}
-         .liitu-tree-title {{ padding: 8px 10px 4px 10px; font-weight: bold; }}
-         button.liitu-tab-close {{ min-width: 18px; min-height: 18px; padding: 0 4px; }}"
-    );
+    let family = config.font_family.clone().unwrap_or_else(|| "monospace".into());
+    let family = format!("\"{}\", monospace", family.replace(['"', '\\', ';', '}'], ""));
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(&css);
+    provider.load_from_string(&palette.css(size, &family));
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
@@ -284,6 +292,12 @@ fn load_css(config: &Config) {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
+    let sm = sourceview5::StyleSchemeManager::default();
+    if let Some(dir) = theme::install_schemes() {
+        sm.prepend_search_path(&dir.to_string_lossy());
+    }
+    sm.scheme(palette.id)
+        .or_else(|| sm.scheme(if palette.dark { "Adwaita-dark" } else { "Adwaita" }))
 }
 
 pub fn run_server(started: Instant) -> ExitCode {
@@ -355,16 +369,20 @@ pub fn run_server(started: Instant) -> ExitCode {
     let cell = app_cell.clone();
     let rx_cell = RefCell::new(Some(rx));
     gtk_app.connect_startup(move |gapp| {
+        let config = Config::load().unwrap_or_default();
+        let palette = pick_palette(&config);
+        let blame_mode = BlameMode::parse(config.blame.as_deref().unwrap_or("line"));
         let app = Rc::new(App {
             gtk_app: gapp.clone(),
             windows: RefCell::new(Vec::new()),
             scheme: RefCell::new(None),
-            config: Config::load().unwrap_or_default(),
+            palette,
+            blame_mode: std::cell::Cell::new(blame_mode),
+            config,
             hold: RefCell::new(Some(gapp.hold())),
             started,
         });
-        load_css(&app.config);
-        *app.scheme.borrow_mut() = pick_scheme(&app.config);
+        *app.scheme.borrow_mut() = apply_theme(&app.config, app.palette);
 
         let accels: &[(&str, &[&str])] = &[
             ("win.new-tab", &["<Control>n"]),
@@ -377,6 +395,10 @@ pub fn run_server(started: Instant) -> ExitCode {
             ("win.preview", &["<Control><Shift>v"]),
             ("win.toggle-sidebar", &["<Control>b"]),
             ("win.clear-highlights", &["<Control><Shift>Escape"]),
+            ("win.cycle-blame", &["<Control><Alt>b"]),
+            ("win.toggle-minimap", &["<Control><Shift>m"]),
+            ("win.show-diff", &["<Control><Alt>d"]),
+            ("win.peek-change", &["<Control><Alt>c"]),
             ("app.quit", &["<Control>q"]),
         ];
         for (action, keys) in accels {
