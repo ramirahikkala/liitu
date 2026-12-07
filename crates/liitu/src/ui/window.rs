@@ -27,8 +27,9 @@ pub struct Win {
     tabs: RefCell<Vec<Rc<Tab>>>,
     sidebar: Option<super::tree::Sidebar>,
     history: Option<super::history::History>,
+    /// Koko sivupalkki (puu + historia), Ctrl+B piilottaa
+    side: Option<gtk::Widget>,
     quick_open: Rc<QuickOpen>,
-    last_tree_open: RefCell<Option<(PathBuf, std::time::Instant)>>,
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     search_settings: sourceview5::SearchSettings,
@@ -129,14 +130,22 @@ impl Win {
 
         let win_cell: Rc<RefCell<Weak<Win>>> = Rc::new(RefCell::new(Weak::new()));
         let sidebar = root.as_ref().map(|r| {
-            let (wc, wc2, wc3) = (win_cell.clone(), win_cell.clone(), win_cell.clone());
+            let (wc, wc2, wc3, wc4) = (win_cell.clone(), win_cell.clone(), win_cell.clone(), win_cell.clone());
             super::tree::build(
                 r,
                 Rc::new(move |p: PathBuf| {
                     if let Some(w) = wc.borrow().upgrade() {
-                        w.open_from_tree(p);
+                        w.tree_preview(p);
                     }
                 }),
+                {
+                    let wc = wc4.clone();
+                    Rc::new(move |p: PathBuf| {
+                        if let Some(w) = wc.borrow().upgrade() {
+                            w.tree_open(p);
+                        }
+                    })
+                },
                 Rc::new(move |p: PathBuf| {
                     if let Some(w) = wc3.borrow().upgrade() {
                         w.open_at_first_change(p);
@@ -152,9 +161,9 @@ impl Win {
         let palette = app.palette;
         let history = root.as_ref().filter(|r| crate::git::repo_root_of_dir(r).is_some()).map(|r| {
             let wc = win_cell.clone();
-            super::history::build(r, palette, move |repo, hash, summary| {
+            super::history::build(r, palette, move |repo, hash, summary, pin| {
                 if let Some(w) = wc.borrow().upgrade() {
-                    w.show_commit(repo, hash, summary);
+                    w.show_commit(repo, hash, summary, pin);
                 }
             })
         });
@@ -183,12 +192,18 @@ impl Win {
         }})
         // Sivupalkki ei vaadi leveyttä: kapeana sisältö lyhenee ja leikkautuu oikealta
         .map(|w| {
-            gtk::ScrolledWindow::builder()
+            let sw = gtk::ScrolledWindow::builder()
                 .child(&w)
                 .hscrollbar_policy(gtk::PolicyType::External)
                 .vscrollbar_policy(gtk::PolicyType::Never)
-                .build()
-                .upcast()
+                .build();
+            // Ei koskaan vaakavieritystä (GTK vierittäisi fokusoidun rivin näkyviin → vasen reuna leikkautuu)
+            sw.hadjustment().connect_value_changed(|a| {
+                if a.value() != 0.0 {
+                    a.set_value(0.0);
+                }
+            });
+            sw.upcast()
         });
         match &side_widget {
             Some(side) => {
@@ -251,8 +266,8 @@ impl Win {
             tabs: RefCell::new(Vec::new()),
             sidebar,
             history,
+            side: side_widget.clone(),
             quick_open,
-            last_tree_open: RefCell::new(None),
             search_bar,
             search_entry,
             search_settings,
@@ -474,6 +489,12 @@ impl Win {
                 }
             }
         });
+        self.add_action("focus-sidebar", |w| {
+            if let (Some(sb), Some(side)) = (&w.sidebar, &w.side) {
+                side.set_visible(true);
+                sb.focus_tree();
+            }
+        });
         self.add_action("quick-open", |w| w.show_quick_open(QuickMode::Files, ""));
         self.add_action("goto-symbol", |w| w.show_quick_open(QuickMode::Files, "@"));
         self.add_action("find-in-project", |w| {
@@ -529,8 +550,8 @@ impl Win {
             }
         });
         self.add_action("toggle-sidebar", |w| {
-            if let Some(sb) = &w.sidebar {
-                sb.widget.set_visible(!sb.widget.is_visible());
+            if let Some(side) = &w.side {
+                side.set_visible(!side.is_visible());
             }
         });
         // Ctrl+Alt+D vaihtaa näkymää: tiedosto ↔ sen diff
@@ -620,7 +641,9 @@ impl Win {
     }
 
     /// Avaa commitin sisällön vain luku -välilehteen (tai siirtyy olemassa olevaan).
-    pub fn show_commit(self: &Rc<Self>, repo: PathBuf, hash: String, summary: String) {
+    pub fn show_commit(self: &Rc<Self>, repo: PathBuf, hash: String, summary: String, pin: bool) {
+        // Esikatselu (valinta listassa) jättää fokuksen listaan
+        let keep_focus = if pin { None } else { gtk::prelude::GtkWindowExt::focus(&self.window) };
         let title = format!("{} {}", &hash[..7.min(hash.len())], summary);
         let title: String = if title.chars().count() > 40 {
             title.chars().take(39).collect::<String>() + "…"
@@ -629,7 +652,13 @@ impl Win {
         };
         let existing = self.tabs.borrow().iter().find(|t| t.fixed_title.borrow().as_deref() == Some(&title)).cloned();
         if let Some(t) = existing {
-            return self.focus_tab(&t);
+            self.focus_tab(&t);
+            if pin {
+                t.set_preview(false);
+            } else if let Some(f) = keep_focus {
+                f.grab_focus();
+            }
+            return;
         }
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -640,7 +669,10 @@ impl Win {
                 Ok(text) => {
                     let tab = Tab::new(None, "", &w.tab_options(), 0);
                     tab.make_commit_view(title, &format!("{hash}\n{summary}"), &text);
-                    w.add_tab_as(tab, true);
+                    w.add_tab_as(tab, !pin);
+                    if let Some(f) = keep_focus {
+                        f.grab_focus();
+                    }
                 }
                 Err(e) => w.show_status(&e),
             }
@@ -650,6 +682,16 @@ impl Win {
     /// Demoskriptille: pikahaun valinnan siirto ja ponnahdusikkunoiden sulkeminen.
     pub fn quick_open_step(&self, step: i32) {
         self.quick_open.move_selection(step);
+    }
+
+    pub fn tree_select(&self, pos: u32) {
+        if let Some(sb) = &self.sidebar {
+            sb.select(pos);
+        }
+    }
+
+    pub fn focus_name(&self) -> String {
+        gtk::prelude::GtkWindowExt::focus(&self.window).map(|f| f.type_().name().to_string()).unwrap_or_default()
     }
 
     pub fn close_popovers(&self) {
@@ -769,14 +811,24 @@ impl Win {
         tab.view.grab_focus();
     }
 
-    fn open_from_tree(self: &Rc<Self>, path: PathBuf) {
-        // Tuplaklikkaus (sama tiedosto kahdesti nopeasti) tekee välilehdestä pysyvän
-        let now = std::time::Instant::now();
-        let double = matches!(&*self.last_tree_open.borrow(), Some((p, t)) if *p == path && now.duration_since(*t).as_millis() < 500);
-        *self.last_tree_open.borrow_mut() = Some((path.clone(), now));
+    /// Puun valinta: esikatselu, fokus pysyy puussa (nuolilla voi selata).
+    fn tree_preview(self: &Rc<Self>, path: PathBuf) {
+        let focus = gtk::prelude::GtkWindowExt::focus(&self.window);
+        if let Err(e) = self.open_preview(path) {
+            self.show_status(&e);
+        }
+        if let Some(f) = focus {
+            f.grab_focus();
+        }
+    }
+
+    /// Enter / tuplaklikkaus puussa: pysyvä välilehti ja fokus editoriin.
+    fn tree_open(self: &Rc<Self>, path: PathBuf) {
         match self.open_preview(path) {
-            Ok(t) if double => t.set_preview(false),
-            Ok(_) => {}
+            Ok(t) => {
+                t.set_preview(false);
+                t.view.grab_focus();
+            }
             Err(e) => self.show_status(&e),
         }
     }

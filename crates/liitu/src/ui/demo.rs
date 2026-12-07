@@ -111,6 +111,11 @@ pub fn run(app: Rc<App>, win: Rc<Win>, script: String, out: PathBuf) {
                         f.1 = arg.parse::<u32>().unwrap_or(1000) / 10;
                     }
                 }
+                "treeselect" => {
+                    win.tree_select(arg.parse().unwrap_or(0));
+                    glib::timeout_future(Duration::from_millis(400)).await;
+                    eprintln!("liitu demo: fokus {}", win.focus_name());
+                }
                 "quit" => break,
                 other => eprintln!("liitu demo: tuntematon komento {other}"),
             }

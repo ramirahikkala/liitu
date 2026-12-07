@@ -470,6 +470,7 @@ pub fn run_server(started: Instant) -> ExitCode {
             ("win.find-in-project", &["<Control><Shift>f"]),
             ("win.goto-symbol", &["<Control>r"]),
             ("win.settings", &["<Control>comma"]),
+            ("win.focus-sidebar", &["<Control><Shift>e"]),
             ("win.open-folder", &["<Control><Shift>o"]),
             ("win.save", &["<Control>s"]),
             ("win.save-as", &["<Control><Shift>s"]),

@@ -31,7 +31,7 @@ struct State {
     log_key: RefCell<String>,
     log_loading: Cell<bool>,
     pr_loading: Cell<bool>,
-    on_commit: Box<dyn Fn(PathBuf, String, String)>,
+    on_commit: Box<dyn Fn(PathBuf, String, String, bool)>,
 }
 
 pub struct History {
@@ -50,7 +50,9 @@ fn section_header(title: &gtk::Label, extra: Option<&gtk::Widget>) -> gtk::Box {
     b
 }
 
-pub fn build(root: &Path, palette: &'static Palette, on_commit: impl Fn(PathBuf, String, String) + 'static) -> History {
+/// `on_commit(repo, hash, otsikko, pysyvä)`: valinta → esikatselu (fokus jää listaan),
+/// Enter/tuplaklikkaus → pysyvä välilehti.
+pub fn build(root: &Path, palette: &'static Palette, on_commit: impl Fn(PathBuf, String, String, bool) + 'static) -> History {
     let parse = |s: &str| gdk::RGBA::parse(s).unwrap_or(gdk::RGBA::WHITE);
     let lane_colors = [palette.accent, palette.function, palette.keyword, palette.string, palette.type_, palette.constant, palette.special]
         .iter()
@@ -92,7 +94,7 @@ pub fn build(root: &Path, palette: &'static Palette, on_commit: impl Fn(PathBuf,
     let history_title = gtk::Label::builder().label(crate::tr!("HISTORIA", "HISTORY")).xalign(0.0).css_classes(["liitu-tree-title"]).build();
     let history_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
-        .activate_on_single_click(true)
+        .activate_on_single_click(false)
         .css_classes(["liitu-history"])
         .build();
     let history_scroller = gtk::ScrolledWindow::builder()
@@ -125,10 +127,21 @@ pub fn build(root: &Path, palette: &'static Palette, on_commit: impl Fn(PathBuf,
     });
 
     let s = state.clone();
-    history_list.connect_row_activated(move |_, row| {
+    let commit_of = |row: &gtk::ListBoxRow| {
         let hash = row.widget_name().to_string();
         let summary = row.tooltip_text().map(|t| t.lines().next().unwrap_or("").to_string()).unwrap_or_default();
-        (s.on_commit)(s.root.clone(), hash, summary);
+        (hash, summary)
+    };
+    history_list.connect_row_activated(move |_, row| {
+        let (hash, summary) = commit_of(row);
+        (s.on_commit)(s.root.clone(), hash, summary, true);
+    });
+    let s = state.clone();
+    history_list.connect_row_selected(move |_, row| {
+        if let Some(row) = row {
+            let (hash, summary) = commit_of(row);
+            (s.on_commit)(s.root.clone(), hash, summary, false);
+        }
     });
     pr_list.connect_row_activated(|list, row| {
         let url = row.widget_name().to_string();

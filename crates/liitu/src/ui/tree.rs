@@ -164,9 +164,23 @@ impl State {
 pub struct Sidebar {
     pub widget: gtk::Widget,
     state: Rc<State>,
+    list: gtk::ListView,
 }
 
 impl Sidebar {
+    /// Demoskriptille: valitse puun rivi (kuten nuolinäppäimellä).
+    pub fn select(&self, pos: u32) {
+        if let Some(sel) = self.list.model().and_downcast::<gtk::SingleSelection>() {
+            sel.set_selected(pos);
+            self.list.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
+        }
+    }
+
+    /// Fokus tiedostopuuhun (Ctrl+Shift+E).
+    pub fn focus_tree(&self) {
+        self.list.grab_focus();
+    }
+
     /// Hakee `git status`in taustalla ja päivittää puun ja muutoslistan.
     pub fn refresh(&self) {
         let Some(repo) = self.state.repo.clone() else { return };
@@ -184,8 +198,11 @@ impl Sidebar {
     }
 }
 
+/// `on_preview`: valinta vaihtui (klikkaus tai nuolinäppäin) → esikatselu, fokus jää puuhun.
+/// `on_open`: Enter tai tuplaklikkaus → pysyvä välilehti, fokus editoriin.
 pub fn build(
     root: &Path,
+    on_preview: Rc<dyn Fn(PathBuf)>,
     on_open: Rc<dyn Fn(PathBuf)>,
     on_open_change: Rc<dyn Fn(PathBuf)>,
     on_diff: Rc<dyn Fn(PathBuf)>,
@@ -260,6 +277,20 @@ pub fn build(
         let expander = gtk::TreeExpander::new();
         expander.set_child(Some(&row));
         expander.set_indent_for_icon(true);
+        // Kansion klikkaus avaa/sulkee sen (tiedostot hoitaa valinnan muutos)
+        let click = gtk::GestureClick::new();
+        let e = expander.downgrade();
+        click.connect_released(move |_, n, _, _| {
+            if n != 1 {
+                return;
+            }
+            if let Some(r) = e.upgrade().and_then(|e| e.list_row()) {
+                if r.is_expandable() {
+                    r.set_expanded(!r.is_expanded());
+                }
+            }
+        });
+        row.add_controller(click);
         item.set_child(Some(&expander));
     });
     let st = Rc::downgrade(&state);
@@ -284,17 +315,51 @@ pub fn build(
     });
 
     let list = gtk::ListView::new(Some(selection.clone()), Some(factory));
-    // Yksi klikkaus avaa tiedoston / avaa tai sulkee kansion
-    list.set_single_click_activate(true);
-    list.connect_activate(move |_, pos| {
-        let Some(row) = selection.item(pos).and_downcast::<gtk::TreeListRow>() else { return };
-        let Some(info) = row.item().and_downcast::<gio::FileInfo>() else { return };
+    // Valinta (klikkaus tai nuolet) avaa tiedoston esikatseluun; Enter/tuplaklikkaus pysyväksi
+    let file_of = |row: &gtk::TreeListRow| -> Option<PathBuf> {
+        let info = row.item().and_downcast::<gio::FileInfo>()?;
         if info.file_type() == gio::FileType::Directory {
-            row.set_expanded(!row.is_expanded());
-        } else if let Some(path) = info_file(&info).and_then(|f| f.path()) {
-            on_open(path);
+            return None;
+        }
+        info_file(&info).and_then(|f| f.path())
+    };
+    selection.connect_selected_item_notify(move |sel| {
+        if let Some(path) = sel.selected_item().and_downcast::<gtk::TreeListRow>().as_ref().and_then(file_of) {
+            on_preview(path);
         }
     });
+    let sel = selection.clone();
+    list.connect_activate(move |_, pos| {
+        let Some(row) = sel.item(pos).and_downcast::<gtk::TreeListRow>() else { return };
+        match file_of(&row) {
+            Some(path) => on_open(path),
+            None => row.set_expanded(!row.is_expanded()),
+        }
+    });
+    // Oikea nuoli avaa kansion, vasen sulkee tai siirtyy ylätasolle
+    let keys = gtk::EventControllerKey::new();
+    let sel = selection.clone();
+    let lv = list.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        use gtk::gdk::Key;
+        let Some(row) = sel.selected_item().and_downcast::<gtk::TreeListRow>() else { return glib::Propagation::Proceed };
+        match key {
+            Key::Right if row.is_expandable() && !row.is_expanded() => row.set_expanded(true),
+            Key::Left if row.is_expanded() => row.set_expanded(false),
+            Key::Left => {
+                if let Some(parent) = row.parent() {
+                    let pos = parent.position();
+                    sel.set_selected(pos);
+                    if let Some(lv) = lv.upgrade() {
+                        lv.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
+                    }
+                }
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    });
+    list.add_controller(keys);
 
     let title = gtk::Label::builder()
         .label(
@@ -303,6 +368,7 @@ pub fn build(
                 .unwrap_or_else(|| root.display().to_string()),
         )
         .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
         .tooltip_text(root.display().to_string())
         .css_classes(["liitu-tree-title"])
         .build();
@@ -316,7 +382,7 @@ pub fn build(
     vbox.append(&changes_section);
     vbox.append(&title);
     vbox.append(&scroller);
-    let sidebar = Sidebar { widget: vbox.upcast(), state };
+    let sidebar = Sidebar { widget: vbox.upcast(), state, list };
     sidebar.refresh();
     sidebar
 }

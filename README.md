@@ -55,6 +55,9 @@ for chalk).
 - **Preview tabs** like VS Code: a single click in the tree, the changes list, the
   history or quick open reuses one italic preview tab, so tabs don't pile up. Editing the
   file, double-clicking it or choosing "Keep open" makes the tab permanent.
+- **Keyboard navigation** in the file tree and history: arrow keys move and preview the
+  selected file or commit while focus stays in the list, Right/Left expand and collapse
+  folders, Enter opens for good. Ctrl+Shift+E focuses the file tree.
 - **Tab menu** (right-click): close, close others, close to the right, close saved,
   close all, copy path. A middle click closes the tab.
 - **Minimap** on the right with the whole file in miniature.
@@ -122,6 +125,7 @@ the one you run it on, so the glibc and GTK versions match.
 | Ctrl+F | find in file |
 | Ctrl+Shift+V | markdown / HTML preview |
 | Ctrl+B | show / hide the sidebar |
+| Ctrl+Shift+E | focus the file tree (arrows move, Enter opens) |
 | Ctrl+Shift+M | show / hide the minimap |
 | F8 / Shift+F8 | next / previous change |
 | Ctrl+Alt+C | show the change at the cursor |
