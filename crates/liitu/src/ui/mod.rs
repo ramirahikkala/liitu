@@ -1,6 +1,7 @@
 //! Editoriprosessi (`liitu --server`): GTK-sovellus + socket-kuuntelijat.
 
 mod gitview;
+mod history;
 mod quickopen;
 mod tab;
 mod theme;
@@ -79,6 +80,10 @@ impl App {
         self.windows.borrow_mut().retain(|w| !std::ptr::eq(w.as_ref(), win));
     }
 
+    pub fn find_tab_pub(&self, path: &Path) -> Option<(Rc<Win>, Rc<Tab>)> {
+        self.find_tab(path)
+    }
+
     fn find_tab(&self, path: &Path) -> Option<(Rc<Win>, Rc<Tab>)> {
         self.windows
             .borrow()
@@ -102,6 +107,8 @@ impl App {
         }
         let (win, tab) = match self.find_tab(&path) {
             Some((w, t)) => {
+                // Nimenomainen avaus (komentorivi, MCP, tiedostoikkuna) tekee välilehdestä pysyvän
+                t.set_preview(false);
                 w.focus_tab(&t);
                 (w, t)
             }

@@ -217,6 +217,7 @@ impl Palette {
 @define-color faint {faint};
 @define-color accent {accent};
 @define-color selection {selection};
+@define-color constant {constant};
 
 window.liitu, window.liitu.background {{ background-color: @bg; color: @fg; }}
 
@@ -247,6 +248,7 @@ window.liitu button.liitu-tab-close {{
   color: @faint; background: none; border: none; box-shadow: none;
   min-width: 20px; min-height: 20px; padding: 0; margin-left: 6px; border-radius: 4px;
 }}
+window.liitu .liitu-tab-preview {{ font-style: italic; opacity: 0.85; }}
 window.liitu button.liitu-tab-close:hover {{ color: @fg; background: alpha(@fg, 0.1); }}
 
 /* Editori */
@@ -288,6 +290,27 @@ window.liitu list.liitu-changes > row:hover button.liitu-diff-button {{ opacity:
 window.liitu button.liitu-diff-button:hover {{ color: @fg; background: alpha(@fg, 0.1); }}
 popover .liitu-hunk-buttons {{ border-top: 1px solid alpha(currentColor, 0.15); padding-top: 4px; }}
 popover label.liitu-hunk {{ font-family: {font_family}; font-size: {font_size}pt; padding: 4px 6px; }}
+
+/* Historia ja pull requestit */
+window.liitu .liitu-history-panel {{ border-top: 1px solid @border; }}
+window.liitu paned.liitu-side-paned > separator {{ min-height: 1px; background: @border; }}
+window.liitu .liitu-section-header {{ padding-right: 6px; }}
+window.liitu .liitu-section-button {{ min-height: 20px; min-width: 20px; padding: 2px; color: @faint; }}
+window.liitu .liitu-section-button:hover {{ color: @fg; }}
+window.liitu .liitu-section-status {{ color: @faint; font-size: 0.88em; padding: 0 14px 6px 14px; }}
+window.liitu list.liitu-history {{ background: transparent; color: @fg; }}
+window.liitu list.liitu-history > row {{ padding: 0 8px 0 6px; margin: 0 6px; border-radius: 5px; min-height: 24px; }}
+window.liitu list.liitu-history > row:hover {{ background: alpha(@fg, 0.05); }}
+window.liitu list.liitu-history > row:selected {{ background: @selection; }}
+window.liitu .liitu-commit-summary {{ color: alpha(@fg, 0.88); font-size: 0.93em; }}
+window.liitu .liitu-commit-time {{ color: @faint; font-size: 0.82em; }}
+window.liitu .liitu-ref {{ font-size: 0.75em; padding: 0 5px; border-radius: 4px; border: 1px solid; }}
+window.liitu .liitu-ref-head {{ color: @accent; border-color: alpha(@accent, 0.6); background: alpha(@accent, 0.12); font-weight: bold; }}
+window.liitu .liitu-ref-branch {{ color: @accent; border-color: alpha(@accent, 0.45); }}
+window.liitu .liitu-ref-remote {{ color: @dim; border-color: alpha(@dim, 0.4); }}
+window.liitu .liitu-ref-tag {{ color: @constant; border-color: alpha(@constant, 0.5); }}
+window.liitu list.liitu-prs > row {{ padding: 4px 10px; }}
+window.liitu .liitu-pr-number {{ color: @accent; font-size: 0.9em; font-weight: bold; }}
 
 /* Pikahaku */
 popover .liitu-quickopen {{ padding: 4px; }}
@@ -347,6 +370,7 @@ window.liitu scrollbar slider:hover {{ background: alpha(@fg, 0.32); }}
             faint = p.faint,
             accent = p.accent,
             selection = p.selection,
+            constant = p.constant,
             git_modified = p.git_modified,
             git_added = p.git_added,
             git_deleted = p.git_deleted,

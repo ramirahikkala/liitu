@@ -10,6 +10,10 @@ use std::time::Duration;
 
 use super::quickopen::QuickOpen;
 use super::tab::{Tab, TabOptions};
+
+fn group_action(tab: &Tab, name: &str) -> Option<gio::SimpleAction> {
+    tab.action_group.borrow().as_ref()?.lookup_action(name).and_downcast::<gio::SimpleAction>()
+}
 use super::App;
 
 const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
@@ -22,7 +26,9 @@ pub struct Win {
     stack: gtk::Stack,
     tabs: RefCell<Vec<Rc<Tab>>>,
     sidebar: Option<super::tree::Sidebar>,
+    history: Option<super::history::History>,
     quick_open: Rc<QuickOpen>,
+    last_tree_open: RefCell<Option<(PathBuf, std::time::Instant)>>,
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     search_settings: sourceview5::SearchSettings,
@@ -140,11 +146,43 @@ impl Win {
                 }),
             )
         });
-        match &sidebar {
-            Some(sb) => {
+        let palette = app.palette;
+        let history = root.as_ref().filter(|r| crate::git::repo_root_of_dir(r).is_some()).map(|r| {
+            let wc = win_cell.clone();
+            super::history::build(r, palette, move |repo, hash, summary| {
+                if let Some(w) = wc.borrow().upgrade() {
+                    w.show_commit(repo, hash, summary);
+                }
+            })
+        });
+        // Sivupalkki: ylhäällä muutokset + tiedostopuu, alhaalla PR:t + historia (säädettävä jako)
+        let side_widget: Option<gtk::Widget> = sidebar.as_ref().map(|sb| match &history {
+            Some(h) => {
+                let p = gtk::Paned::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .start_child(&sb.widget)
+                    .end_child(&h.widget)
+                    .resize_start_child(true)
+                    .shrink_end_child(false)
+                    .css_classes(["liitu-side-paned"])
+                    .build();
+                // Alkujako suhteessa korkeuteen, kun koko tiedetään (sen jälkeen käyttäjän säätämä)
+                let done = Cell::new(false);
+                p.connect_max_position_notify(move |p| {
+                    if !done.get() && p.max_position() > 100 {
+                        done.set(true);
+                        p.set_position(p.max_position() * 62 / 100);
+                    }
+                });
+                p.upcast()
+            }
+            None => sb.widget.clone(),
+        });
+        match &side_widget {
+            Some(side) => {
                 let paned = gtk::Paned::builder()
                     .orientation(gtk::Orientation::Horizontal)
-                    .start_child(&sb.widget)
+                    .start_child(side)
                     .end_child(&stack)
                     .position(250)
                     .resize_start_child(false)
@@ -166,10 +204,13 @@ impl Win {
             &vbox,
             move |path, line| {
                 if let Some(w) = wc.borrow().upgrade() {
-                    if let Some(app) = w.app.upgrade() {
-                        if let Err(e) = app.open_path(path, line, None, None) {
-                            w.show_status(&e);
+                    match w.open_preview(path) {
+                        Ok(t) => {
+                            if let Some(l) = line {
+                                t.goto(l, None);
+                            }
                         }
+                        Err(e) => w.show_status(&e),
                     }
                 }
             },
@@ -195,7 +236,9 @@ impl Win {
             stack,
             tabs: RefCell::new(Vec::new()),
             sidebar,
+            history,
             quick_open,
+            last_tree_open: RefCell::new(None),
             search_bar,
             search_entry,
             search_settings,
@@ -528,10 +571,8 @@ impl Win {
 
     /// Avaa tiedoston sellaisenaan ja vie kursorin ensimmäiseen muutokseen.
     pub fn open_at_first_change(self: &Rc<Self>, path: PathBuf) {
-        let Some(app) = self.app.upgrade() else { return };
-        match app.open_path(path, None, None, None) {
-            Ok((_, Some(tab))) => tab.jump_to_first_change(),
-            Ok(_) => {}
+        match self.open_preview(path) {
+            Ok(tab) => tab.jump_to_first_change(),
             Err(e) => self.show_status(&e),
         }
     }
@@ -543,6 +584,37 @@ impl Win {
         if let Some(sb) = &self.sidebar {
             sb.refresh();
         }
+        if let Some(h) = &self.history {
+            h.refresh();
+        }
+    }
+
+    /// Avaa commitin sisällön vain luku -välilehteen (tai siirtyy olemassa olevaan).
+    pub fn show_commit(self: &Rc<Self>, repo: PathBuf, hash: String, summary: String) {
+        let title = format!("{} {}", &hash[..7.min(hash.len())], summary);
+        let title: String = if title.chars().count() > 40 {
+            title.chars().take(39).collect::<String>() + "…"
+        } else {
+            title
+        };
+        let existing = self.tabs.borrow().iter().find(|t| t.fixed_title.borrow().as_deref() == Some(&title)).cloned();
+        if let Some(t) = existing {
+            return self.focus_tab(&t);
+        }
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let h = hash.clone();
+            let Ok(res) = gio::spawn_blocking(move || crate::git::show_commit(&repo, &h)).await else { return };
+            let Some(w) = weak.upgrade() else { return };
+            match res {
+                Ok(text) => {
+                    let tab = Tab::new(None, "", &w.tab_options(), 0);
+                    tab.make_commit_view(title, &format!("{hash}\n{summary}"), &text);
+                    w.add_tab_as(tab, true);
+                }
+                Err(e) => w.show_status(&e),
+            }
+        });
     }
 
     /// Avaa (tai päivittää) tiedoston commitoimattomat muutokset omaan välilehteen.
@@ -632,19 +704,34 @@ impl Win {
     }
 
     fn open_from_tree(self: &Rc<Self>, path: PathBuf) {
-        let result = match self.find_tab(&path) {
-            Some(t) => {
-                self.focus_tab(&t);
-                Ok(())
-            }
-            None => self.open_file(path, None).map(|_| ()),
-        };
-        if let Err(e) = result {
-            self.show_status(&e);
+        // Tuplaklikkaus (sama tiedosto kahdesti nopeasti) tekee välilehdestä pysyvän
+        let now = std::time::Instant::now();
+        let double = matches!(&*self.last_tree_open.borrow(), Some((p, t)) if *p == path && now.duration_since(*t).as_millis() < 500);
+        *self.last_tree_open.borrow_mut() = Some((path.clone(), now));
+        match self.open_preview(path) {
+            Ok(t) if double => t.set_preview(false),
+            Ok(_) => {}
+            Err(e) => self.show_status(&e),
         }
     }
 
-    pub fn open_file(self: &Rc<Self>, path: PathBuf, guard: Option<Vec<PathBuf>>) -> Result<Rc<Tab>, String> {
+    /// Avaa tiedoston esikatseluvälilehteen (tai siirtyy jo avoimeen).
+    pub fn open_preview(self: &Rc<Self>, path: PathBuf) -> Result<Rc<Tab>, String> {
+        if let Some(t) = self.find_tab(&path) {
+            self.focus_tab(&t);
+            return Ok(t);
+        }
+        if let Some((w, t)) = self.app.upgrade().and_then(|a| a.find_tab_pub(&path)) {
+            w.focus_tab(&t);
+            w.window.present();
+            return Ok(t);
+        }
+        let tab = self.load_tab(path, None)?;
+        self.add_tab_as(tab.clone(), true);
+        Ok(tab)
+    }
+
+    fn load_tab(self: &Rc<Self>, path: PathBuf, guard: Option<Vec<PathBuf>>) -> Result<Rc<Tab>, String> {
         let text = match std::fs::metadata(&path) {
             Ok(m) if m.len() > MAX_FILE_SIZE => {
                 return Err(format!("{}: liian suuri ({} Mt)", path.display(), m.len() / 1_048_576));
@@ -660,18 +747,43 @@ impl Win {
         };
         let tab = Tab::new(Some(path), &text, &self.tab_options(), 0);
         *tab.guard.borrow_mut() = guard;
+        Ok(tab)
+    }
+
+    pub fn open_file(self: &Rc<Self>, path: PathBuf, guard: Option<Vec<PathBuf>>) -> Result<Rc<Tab>, String> {
+        let tab = self.load_tab(path, guard)?;
         self.add_tab(tab.clone());
         Ok(tab)
     }
 
     pub fn add_tab(self: &Rc<Self>, tab: Rc<Tab>) {
+        self.add_tab_as(tab, false);
+    }
+
+    /// Lisää välilehden. Esikatseluvälilehti korvaa edellisen esikatselun (jos sitä ei ole muokattu).
+    pub fn add_tab_as(self: &Rc<Self>, tab: Rc<Tab>, preview: bool) {
         let tab_label = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         tab_label.append(&tab.label);
         tab_label.append(&tab.close_button);
+        tab.set_preview(preview);
+        let old_preview = if preview {
+            self.tabs.borrow().iter().find(|t| t.transient.get() && !t.buffer.is_modified()).cloned()
+        } else {
+            None
+        };
         // Lisätään listaan ennen notebookia, jotta switch-page löytää välilehden.
         self.tabs.borrow_mut().push(tab.clone());
-        let n = self.notebook.append_page(&tab.root, Some(&tab_label));
+        let n = match old_preview.as_ref().and_then(|o| self.notebook.page_num(&o.root)) {
+            Some(pos) => self.notebook.insert_page(&tab.root, Some(&tab_label), Some(pos + 1)),
+            None => self.notebook.append_page(&tab.root, Some(&tab_label)),
+        };
         self.notebook.set_tab_reorderable(&tab.root, true);
+        self.notebook.set_current_page(Some(n));
+        if let Some(old) = old_preview {
+            self.remove_tab(&old);
+        }
+        let n = self.notebook.page_num(&tab.root).unwrap_or(n);
+        self.setup_tab_label(&tab, &tab_label);
 
         let (w, t) = (Rc::downgrade(self), Rc::downgrade(&tab));
         tab.close_button.connect_clicked(move |_| {
@@ -688,6 +800,12 @@ impl Win {
                 if w.current_tab().is_some_and(|c| Rc::ptr_eq(&c, &t)) {
                     w.update_statusbar_for(Some(&t));
                 }
+            }
+        });
+        let t = Rc::downgrade(&tab);
+        tab.buffer.connect_end_user_action(move |_| {
+            if let Some(t) = t.upgrade() {
+                t.set_preview(false);
             }
         });
         let (w, t) = (Rc::downgrade(self), Rc::downgrade(&tab));
@@ -732,6 +850,103 @@ impl Win {
                 _ => {}
             }
         });
+    }
+
+    /// Välilehden otsikon hiiritoiminnot: tuplaklikkaus = pidä auki, keskiklikkaus = sulje,
+    /// oikea klikkaus = valikko.
+    fn setup_tab_label(self: &Rc<Self>, tab: &Rc<Tab>, label: &gtk::Box) {
+        let group = gio::SimpleActionGroup::new();
+        let add = |name: &str, f: fn(&Rc<Win>, &Rc<Tab>)| {
+            let a = gio::SimpleAction::new(name, None);
+            let (w, t) = (Rc::downgrade(self), Rc::downgrade(tab));
+            a.connect_activate(move |_, _| {
+                if let (Some(w), Some(t)) = (w.upgrade(), t.upgrade()) {
+                    f(&w, &t);
+                }
+            });
+            group.add_action(&a);
+        };
+        add("close", |w, t| w.close_tab(t));
+        add("close-others", |w, t| w.close_tabs_where(|o, _| !Rc::ptr_eq(o, t)));
+        add("close-right", |w, t| {
+            let pos = w.notebook.page_num(&t.root).unwrap_or(0);
+            w.close_tabs_where(|_, i| i > pos)
+        });
+        add("close-saved", |w, _| w.close_tabs_where(|o, _| !o.buffer.is_modified()));
+        add("close-all", |w, _| w.close_tabs_where(|_, _| true));
+        add("keep-open", |_, t| t.set_preview(false));
+        add("copy-path", |w, t| {
+            if let Some(p) = &*t.path.borrow() {
+                w.window.clipboard().set_text(&p.to_string_lossy());
+                w.show_status("Polku kopioitu");
+            }
+        });
+        label.insert_action_group("tab", Some(&group));
+
+        let menu = gio::Menu::new();
+        let s1 = gio::Menu::new();
+        s1.append(Some("Sulje"), Some("tab.close"));
+        s1.append(Some("Sulje muut"), Some("tab.close-others"));
+        s1.append(Some("Sulje oikealla olevat"), Some("tab.close-right"));
+        s1.append(Some("Sulje tallennetut"), Some("tab.close-saved"));
+        s1.append(Some("Sulje kaikki"), Some("tab.close-all"));
+        let s2 = gio::Menu::new();
+        s2.append(Some("Pidä auki"), Some("tab.keep-open"));
+        s2.append(Some("Kopioi polku"), Some("tab.copy-path"));
+        menu.append_section(None, &s1);
+        menu.append_section(None, &s2);
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_parent(label);
+        popover.set_has_arrow(false);
+
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        let (w, t) = (Rc::downgrade(self), Rc::downgrade(tab));
+        click.connect_pressed(move |g, n, x, y| {
+            let (Some(w), Some(t)) = (w.upgrade(), t.upgrade()) else { return };
+            match g.current_button() {
+                gtk::gdk::BUTTON_SECONDARY => {
+                    if let Some(a) = group_action(&t, "keep-open") {
+                        a.set_enabled(t.transient.get());
+                    }
+                    popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                    popover.popup();
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                }
+                gtk::gdk::BUTTON_MIDDLE => {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    w.close_tab(&t);
+                }
+                gtk::gdk::BUTTON_PRIMARY if n == 2 => t.set_preview(false),
+                _ => {}
+            }
+        });
+        label.add_controller(click);
+        *tab.action_group.borrow_mut() = Some(group);
+    }
+
+    /// Sulkee ehdon täyttävät välilehdet. Tallentamattomat jätetään auki (ei kymmentä dialogia).
+    fn close_tabs_where(self: &Rc<Self>, pred: impl Fn(&Rc<Tab>, u32) -> bool) {
+        let tabs: Vec<(Rc<Tab>, u32)> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| self.notebook.page_num(&t.root).map(|i| (t.clone(), i)))
+            .collect();
+        let mut kept = 0;
+        for (t, i) in tabs {
+            if !pred(&t, i) {
+                continue;
+            }
+            if t.buffer.is_modified() {
+                kept += 1;
+            } else {
+                self.remove_tab(&t);
+            }
+        }
+        if kept > 0 {
+            self.show_status(&format!("{kept} tallentamatonta välilehteä jätettiin auki"));
+        }
     }
 
     fn remove_tab(&self, tab: &Rc<Tab>) {

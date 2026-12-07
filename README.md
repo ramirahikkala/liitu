@@ -25,6 +25,15 @@ tiedostoja, korostaa koodialueita ja lukea, mitä käyttäjä on valinnut.
 - **Pikahaku (Ctrl+P / Ctrl+O):** sumea haku projektin tiedostoista (git-repossa
   `git ls-files`, joten .gitignore huomioidaan). `nimi:42` avaa riviltä, `:42` siirtyy
   riville nykyisessä tiedostossa, välilyönti erottaa hakusanat (`ui tab`).
+- **Esikatseluvälilehdet (kuten VS Code):** yhden klikkauksen avaus puusta, muutoslistasta,
+  historiasta tai pikahausta korvaa edellisen esikatselun (kursiivi otsikko). Muokkaus,
+  tuplaklikkaus tai "Pidä auki" tekee välilehdestä pysyvän. Oikea klikkaus välilehteen:
+  sulje / muut / oikealla olevat / tallennetut / kaikki, kopioi polku. Keskiklikkaus sulkee.
+- **Historia ja pull requestit:** sivupalkin alaosassa commit-graafi (haarat, yhdistämiset,
+  haara- ja tagimerkit; klikkaus avaa commitin sisällön) ja avoimet PR:t. PR:t haetaan
+  `origin`-remoten mukaan: GitHub `gh`:lla, Azure DevOps `az repos`illa (vaatii
+  `az extension add --name azure-devops` ja `az login`). Jos pääsy puuttuu, osiossa lukee
+  mitä tehdä. Klikkaus avaa PR:n selaimessa; lista päivittyy 3 min välein.
 - **Esikatselu:** markdown natiivisti viereen, HTML omaan ikkunaan.
 
 | Paperi + blame kaikilla riveillä | Commitoimattomat muutokset |

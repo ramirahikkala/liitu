@@ -6,10 +6,14 @@ mod fuzzy;
 #[cfg(feature = "gui")]
 mod git;
 #[cfg(feature = "gui")]
+mod graph;
+#[cfg(feature = "gui")]
 mod markdown;
 mod mcp;
 #[cfg(feature = "gui")]
 mod paths;
+#[cfg(feature = "gui")]
+mod prs;
 mod protocol;
 #[cfg(feature = "gui")]
 mod server;

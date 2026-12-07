@@ -195,7 +195,7 @@ pub fn build(
         .child(&changes_list)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
-        .max_content_height(240)
+        .max_content_height(170)
         .build();
     let changes_section = gtk::Box::new(gtk::Orientation::Vertical, 0);
     changes_section.add_css_class("liitu-changes-section");

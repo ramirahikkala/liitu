@@ -65,6 +65,11 @@ pub struct Tab {
     palette: &'static Palette,
     /// Diff-välilehti: näytettävä nimi ja tiedosto, jonka muutoksia se näyttää.
     pub diff_of: RefCell<Option<PathBuf>>,
+    /// Kiinteä otsikko (esim. commit-näkymä)
+    pub fixed_title: RefCell<Option<String>>,
+    /// Esikatseluvälilehti: seuraava esikatseluavaus korvaa sen (kursiivi otsikko)
+    pub transient: Cell<bool>,
+    pub action_group: RefCell<Option<gio::SimpleActionGroup>>,
     pending_first_change: Cell<bool>,
     /// Avoin muutosikkuna: (popover, lohkon alkurivi, hover-tilassa avattu)
     popover: RefCell<Option<(gtk::Popover, usize, bool)>>,
@@ -221,6 +226,9 @@ impl Tab {
             hunks: RefCell::new(Vec::new()),
             palette: opts.palette,
             diff_of: RefCell::new(None),
+            fixed_title: RefCell::new(None),
+            transient: Cell::new(false),
+            action_group: RefCell::new(None),
             pending_first_change: Cell::new(false),
             popover: RefCell::new(None),
             hover_timer: RefCell::new(None),
@@ -311,6 +319,22 @@ impl Tab {
         self.view.set_editable(false);
         self.view.set_blame_mode(BlameMode::Off);
         self.update_label();
+    }
+
+    /// Vain luku -näkymä commitin sisällöstä (`git show`).
+    pub fn make_commit_view(&self, title: String, tooltip: &str, text: &str) {
+        *self.fixed_title.borrow_mut() = Some(title);
+        let lm = sourceview5::LanguageManager::default();
+        self.buffer.set_language(lm.language("diff").as_ref());
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text(text);
+        self.buffer.end_irreversible_action();
+        self.buffer.set_modified(false);
+        self.buffer.place_cursor(&self.buffer.start_iter());
+        self.view.set_editable(false);
+        self.view.set_blame_mode(BlameMode::Off);
+        self.update_label();
+        self.label.set_tooltip_text(Some(tooltip));
     }
 
     pub fn set_diff_text(&self, diff: &str) {
@@ -796,6 +820,9 @@ impl Tab {
     }
 
     pub fn display_name(&self) -> String {
+        if let Some(t) = &*self.fixed_title.borrow() {
+            return t.clone();
+        }
         if let Some(p) = &*self.diff_of.borrow() {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             return format!("{name} (muutokset)");
@@ -809,6 +836,15 @@ impl Tab {
                 0 | 1 => "Nimetön".into(),
                 n => format!("Nimetön {n}"),
             },
+        }
+    }
+
+    pub fn set_preview(&self, preview: bool) {
+        self.transient.set(preview);
+        if preview {
+            self.label.add_css_class("liitu-tab-preview");
+        } else {
+            self.label.remove_css_class("liitu-tab-preview");
         }
     }
 

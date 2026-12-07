@@ -137,6 +137,78 @@ pub fn diff_text(root: &Path, path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Yksi commit historiaa varten.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogCommit {
+    pub hash: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub time: i64,
+    pub summary: String,
+    /// Haarat ja tagit, esim. ["HEAD -> main", "origin/main", "tag: v1"]
+    pub refs: Vec<String>,
+}
+
+/// Viimeisimmät `limit` committia kaikista haaroista topologisessa järjestyksessä.
+pub fn log(root: &Path, limit: usize) -> Result<Vec<LogCommit>, String> {
+    let out = git(root)
+        .args(["log", "--topo-order", "--branches", "--remotes", "--tags", "HEAD"])
+        .arg(format!("-n{limit}"))
+        .arg("--format=%H%x1f%P%x1f%an%x1f%at%x1f%s%x1f%D%x1e")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("git log epäonnistui (ei committeja?)".into());
+    }
+    Ok(parse_log(&String::from_utf8_lossy(&out.stdout)))
+}
+
+pub fn parse_log(s: &str) -> Vec<LogCommit> {
+    s.split('\x1e')
+        .filter_map(|rec| {
+            let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
+            if f.len() < 6 || f[0].len() < 7 {
+                return None;
+            }
+            Some(LogCommit {
+                hash: f[0].to_string(),
+                parents: f[1].split_whitespace().map(String::from).collect(),
+                author: f[2].to_string(),
+                time: f[3].parse().unwrap_or(0),
+                summary: f[4].to_string(),
+                refs: f[5].split(", ").filter(|r| !r.is_empty()).map(String::from).collect(),
+            })
+        })
+        .collect()
+}
+
+/// Commitin tiedot ja muutokset näytettäväksi.
+pub fn show_commit(root: &Path, hash: &str) -> Result<String, String> {
+    if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("virheellinen commit".into());
+    }
+    let out = git(root)
+        .args(["show", "--no-color", "--no-ext-diff", "--format=fuller", "--stat", "--patch", hash])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("git show epäonnistui".into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `origin`-remoten osoite (tai ensimmäinen remote).
+pub fn remote_url(root: &Path) -> Option<String> {
+    let out = git(root).args(["remote", "get-url", "origin"]).output().ok()?;
+    if out.status.success() {
+        return Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    }
+    let out = git(root).arg("remote").output().ok()?;
+    let first = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
+    let out = git(root).args(["remote", "get-url", &first]).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// Yksi muutoslohko: nykyiset rivit `new_start..new_start+new_len` (0-pohjainen) korvasivat
 /// HEADin rivit `old`. `new_len == 0`: pelkkä poisto kohdasta `new_start`.
 /// `old` sisältää rivinvaihdot, jotta lohkon voi palauttaa tarkasti.
@@ -361,6 +433,18 @@ mod tests {
             }
             assert_eq!(lines.concat(), head, "head={head:?} cur={cur:?}");
         }
+    }
+
+    #[test]
+    fn parses_log_records() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let s = format!("{a}\x1f{b}\x1fRami\x1f1700000000\x1fEka\x1fHEAD -> main, origin/main\x1e\n{b}\x1f\x1fAino\x1f1600000000\x1fJuuri\x1f\x1e\n");
+        let l = parse_log(&s);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].parents, vec![b.clone()]);
+        assert_eq!(l[0].refs, vec!["HEAD -> main", "origin/main"]);
+        assert!(l[1].parents.is_empty() && l[1].refs.is_empty());
     }
 
     #[test]
