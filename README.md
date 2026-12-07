@@ -22,6 +22,9 @@ tiedostoja, korostaa koodialueita ja lukea, mitä käyttäjä on valinnut.
   (kansioissa piste), välilehden nimi keltaisena, jos tiedostossa on commitoimatonta.
   Muutoslistan klikkaus avaa tiedoston sellaisenaan ensimmäisen muutoksen kohdalta;
   rivin ±-nappi avaa diffin omaan välilehteen. Ctrl+Alt+D vaihtaa tiedosto ↔ diff.
+- **Pikahaku (Ctrl+P / Ctrl+O):** sumea haku projektin tiedostoista (git-repossa
+  `git ls-files`, joten .gitignore huomioidaan). `nimi:42` avaa riviltä, `:42` siirtyy
+  riville nykyisessä tiedostossa, välilyönti erottaa hakusanat (`ui tab`).
 - **Esikatselu:** markdown natiivisti viereen, HTML omaan ikkunaan.
 
 | Paperi + blame kaikilla riveillä | Commitoimattomat muutokset |
@@ -44,7 +47,8 @@ Editori sammuu, kun viimeinen ikkuna suljetaan. Loki: `$XDG_RUNTIME_DIR/liitu/li
 
 | Näppäin | Toiminto |
 |---|---|
-| Ctrl+N / Ctrl+O / Ctrl+Shift+O | uusi välilehti / avaa tiedosto / avaa kansio |
+| Ctrl+P tai Ctrl+O | pikahaku: etsi tiedosto (haussa Ctrl+O = selaa levyltä) |
+| Ctrl+N / Ctrl+Shift+O | uusi välilehti / avaa kansio |
 | Ctrl+S / Ctrl+Shift+S | tallenna / tallenna nimellä |
 | Ctrl+W / Ctrl+Q | sulje välilehti / lopeta |
 | Ctrl+F, Enter, Shift+Enter | etsi, seuraava, edellinen |
@@ -149,7 +153,8 @@ crates/liitu-html/  HTML-esikatselu omana prosessinaan (WebKitGTK), jotta
 
 - `LIITU_TIMING=1` kirjoittaa lokiin, montako ms kului ensimmäiseen ruutuun.
 - `LIITU_SCREENSHOT=/tmp/x.png` (+ `LIITU_SCREENSHOT_DELAY_MS`,
-  `LIITU_SCREENSHOT_ACTION=win.preview`) ottaa kuvakaappauksen ensimmäisestä ikkunasta.
+  `LIITU_SCREENSHOT_ACTION=win.quick-open,win.x`, `LIITU_SCREENSHOT_TYPE=teksti`) ottaa
+  kuvakaappauksen ensimmäisestä ikkunasta; näkyvät popoverit tallentuvat omiin kuviinsa.
 - Kontissa ilman GPU:ta `GSK_RENDERER=cairo` on selvästi nopein (≈100 ms ensimmäiseen ruutuun).
 
 ## Tunnetut rajoitukset

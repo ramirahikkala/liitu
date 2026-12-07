@@ -1,6 +1,7 @@
 //! Editoriprosessi (`liitu --server`): GTK-sovellus + socket-kuuntelijat.
 
 mod gitview;
+mod quickopen;
 mod tab;
 mod theme;
 mod tree;
@@ -245,6 +246,17 @@ impl App {
                     });
                 }
             }
+            // LIITU_SCREENSHOT_TYPE=teksti: kirjoita fokusoituun kenttään (toimintojen jälkeen)
+            if let Ok(text) = std::env::var("LIITU_SCREENSHOT_TYPE") {
+                let w2 = w.clone();
+                glib::timeout_add_local_once(Duration::from_millis(delay * 4 / 5), move || {
+                    if let Some(e) = gtk::prelude::GtkWindowExt::focus(&w2).and_then(|f| {
+                        f.ancestor(gtk::Editable::static_type()).or(Some(f))
+                    }).and_downcast::<gtk::Editable>() {
+                        e.set_text(&text);
+                    }
+                });
+            }
             glib::timeout_add_local_once(Duration::from_millis(delay), move || {
                 if let Err(e) = screenshot(&w, Path::new(&out)) {
                     eprintln!("liitu: kuvakaappaus epäonnistui: {e}");
@@ -271,7 +283,29 @@ fn screenshot(window: &gtk::ApplicationWindow, out: &Path) -> Result<(), String>
     let node = snapshot.to_node().ok_or("tyhjä ikkuna")?;
     let renderer = window.renderer().ok_or("ei rendereriä")?;
     let texture = renderer.render_texture(&node, None);
-    texture.save_to_png(out).map_err(|e| e.to_string())
+    texture.save_to_png(out).map_err(|e| e.to_string())?;
+    // Näkyvät popoverit omiin kuviinsa (ne ovat erillisiä pintoja)
+    let mut stack: Vec<gtk::Widget> = window.child().into_iter().collect();
+    let mut n = 0;
+    while let Some(w) = stack.pop() {
+        let mut c = w.first_child();
+        while let Some(ch) = c {
+            c = ch.next_sibling();
+            stack.push(ch);
+        }
+        if let Some(p) = w.downcast_ref::<gtk::Popover>() {
+            if p.is_visible() && p.width() > 0 {
+                let snap = gtk::Snapshot::new();
+                gtk::WidgetPaintable::new(Some(p)).snapshot(&snap, p.width() as f64, p.height() as f64);
+                if let Some(node) = snap.to_node() {
+                    n += 1;
+                    let path = out.with_extension(format!("popover{n}.png"));
+                    renderer.render_texture(&node, None).save_to_png(&path).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn pick_palette(config: &Config) -> &'static Palette {
@@ -402,7 +436,7 @@ pub fn run_server(started: Instant) -> ExitCode {
 
         let accels: &[(&str, &[&str])] = &[
             ("win.new-tab", &["<Control>n"]),
-            ("win.open", &["<Control>o"]),
+            ("win.quick-open", &["<Control>p", "<Control>o"]),
             ("win.open-folder", &["<Control><Shift>o"]),
             ("win.save", &["<Control>s"]),
             ("win.save-as", &["<Control><Shift>s"]),

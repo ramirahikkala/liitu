@@ -289,6 +289,15 @@ window.liitu button.liitu-diff-button:hover {{ color: @fg; background: alpha(@fg
 popover .liitu-hunk-buttons {{ border-top: 1px solid alpha(currentColor, 0.15); padding-top: 4px; }}
 popover label.liitu-hunk {{ font-family: {font_family}; font-size: {font_size}pt; padding: 4px 6px; }}
 
+/* Pikahaku */
+popover .liitu-quickopen {{ padding: 4px; }}
+popover .liitu-quickopen entry {{ min-height: 34px; font-size: 1.05em; }}
+popover list.liitu-quickopen-list {{ background: transparent; }}
+popover list.liitu-quickopen-list > row {{ padding: 5px 10px; border-radius: 5px; }}
+popover list.liitu-quickopen-list > row:selected {{ background: @selection; }}
+popover .liitu-quickopen-dir {{ color: @faint; font-size: 0.9em; }}
+popover .liitu-quickopen-hint {{ color: @faint; font-size: 0.85em; padding: 2px 6px; }}
+
 /* Tilarivi */
 window.liitu .liitu-statusbar {{
   background: @panel; color: @dim; border-top: 1px solid @border;

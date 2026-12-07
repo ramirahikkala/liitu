@@ -2,6 +2,8 @@ mod client;
 #[cfg(feature = "gui")]
 mod config;
 #[cfg(feature = "gui")]
+mod fuzzy;
+#[cfg(feature = "gui")]
 mod git;
 #[cfg(feature = "gui")]
 mod markdown;

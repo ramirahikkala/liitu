@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use super::quickopen::QuickOpen;
 use super::tab::{Tab, TabOptions};
 use super::App;
 
@@ -21,6 +22,7 @@ pub struct Win {
     stack: gtk::Stack,
     tabs: RefCell<Vec<Rc<Tab>>>,
     sidebar: Option<super::tree::Sidebar>,
+    quick_open: Rc<QuickOpen>,
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     search_settings: sourceview5::SearchSettings,
@@ -45,7 +47,8 @@ impl Win {
         let menu = gio::Menu::new();
         let file_section = gio::Menu::new();
         file_section.append(Some("Uusi välilehti"), Some("win.new-tab"));
-        file_section.append(Some("Avaa tiedosto…"), Some("win.open"));
+        file_section.append(Some("Etsi tiedosto…"), Some("win.quick-open"));
+        file_section.append(Some("Avaa levyltä…"), Some("win.open"));
         file_section.append(Some("Avaa kansio…"), Some("win.open-folder"));
         file_section.append(Some("Tallenna"), Some("win.save"));
         file_section.append(Some("Tallenna nimellä…"), Some("win.save-as"));
@@ -88,7 +91,7 @@ impl Win {
             .vexpand(true)
             .build();
         let empty = gtk::Label::builder()
-            .label("Avaa tiedosto puusta tai Ctrl+O · Uusi välilehti Ctrl+N")
+            .label("Ctrl+P etsi tiedosto · Ctrl+N uusi välilehti")
             .css_classes(["dim-label"])
             .build();
         let stack = gtk::Stack::new();
@@ -157,6 +160,31 @@ impl Win {
         }
         vbox.append(&statusbar);
         window.set_child(Some(&vbox));
+
+        let (wc, wc2, wc3) = (win_cell.clone(), win_cell.clone(), win_cell.clone());
+        let quick_open = QuickOpen::new(
+            &vbox,
+            move |path, line| {
+                if let Some(w) = wc.borrow().upgrade() {
+                    if let Some(app) = w.app.upgrade() {
+                        if let Err(e) = app.open_path(path, line, None, None) {
+                            w.show_status(&e);
+                        }
+                    }
+                }
+            },
+            move |line| {
+                if let Some(t) = wc2.borrow().upgrade().and_then(|w| w.current_tab()) {
+                    t.goto(line, None);
+                    t.view.grab_focus();
+                }
+            },
+            move || {
+                if let Some(w) = wc3.borrow().upgrade() {
+                    WidgetExt::activate_action(&w.window, "win.open", None).ok();
+                }
+            },
+        );
         window.add_css_class("liitu");
 
         let win = Rc::new(Win {
@@ -167,6 +195,7 @@ impl Win {
             stack,
             tabs: RefCell::new(Vec::new()),
             sidebar,
+            quick_open,
             search_bar,
             search_entry,
             search_settings,
@@ -366,6 +395,22 @@ impl Win {
                     }
                 }
             });
+        });
+        self.add_action("quick-open", |w| {
+            // Haun konteksti: ikkunan kansio, muuten nykyisen tiedoston repo tai hakemisto
+            let current = w.current_tab().and_then(|t| t.path.borrow().clone());
+            let base = w.root.clone().or_else(|| {
+                let p = current.as_ref()?;
+                crate::git::repo_root(p).or_else(|| p.parent().map(Path::to_path_buf))
+            });
+            let tabs: Vec<PathBuf> = w
+                .tabs
+                .borrow()
+                .iter()
+                .filter_map(|t| t.path.borrow().clone())
+                .filter(|p| Some(p) != current.as_ref())
+                .collect();
+            w.quick_open.show(base, tabs);
         });
         self.add_action("open-folder", |w| {
             let dialog = gtk::FileDialog::builder().title("Avaa kansio").modal(true).build();
