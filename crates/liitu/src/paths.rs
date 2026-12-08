@@ -98,6 +98,12 @@ impl Origin {
         }
     }
 
+    /// Kontti saa hostin editorissa vain koskea jo avoimiin tiedostoihin:
+    /// ei uusia tiedostoja, välilehtiä eikä ikkunoita.
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Origin::Remote { .. })
+    }
+
     /// Onko kanoninen host-polku tämän lähteen sallimalla alueella?
     pub fn allows(&self, real: &Path) -> bool {
         match self {

@@ -38,6 +38,9 @@ pub enum Request {
     },
     /// Avoimet tiedostot, aktiivinen tiedosto, kursori ja valinta.
     GetState {},
+    /// Onko tiedosto jo auki tässä editorissa? Kontin asiakas kysyy tätä
+    /// hostilta ennen kuin se päättää, kumpaan editoriin pyyntö menee.
+    IsOpen { path: String },
     /// Uusi tyhjä ikkuna.
     NewWindow {},
     Ping {},
@@ -78,6 +81,7 @@ impl Request {
                 Ok(())
             }
             Request::ClearHighlights { path: Some(p) } => path_ok(p),
+            Request::IsOpen { path } => path_ok(path),
             _ => Ok(()),
         }
     }
@@ -92,7 +96,6 @@ pub struct Response {
     pub error: Option<String>,
 }
 
-#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl Response {
     pub fn ok(result: serde_json::Value) -> Self {
         Response { ok: true, result: Some(result), error: None }
@@ -112,6 +115,7 @@ mod tests {
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"exec","path":"/bin/sh"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"open","path":"/a","exec":1}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"get_state"}"#).is_ok());
+        assert!(serde_json::from_str::<Request>(r#"{"cmd":"is_open","path":"/a"}"#).is_ok());
     }
 
     #[test]

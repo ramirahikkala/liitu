@@ -136,13 +136,68 @@ impl App {
         Ok((win, Some(tab)))
     }
 
+    /// Näkyykö polku käyttäjälle: auki välilehdellä tai jonkin ikkunan
+    /// tiedostopuussa (projektikansion alla).
+    fn shows(&self, real: &Path) -> bool {
+        self.find_tab(real).is_some()
+            || self.windows.borrow().iter().any(|w| w.root.as_deref().is_some_and(|r| real.starts_with(r)))
+    }
+
+    /// Kontille: tiedosto esiin, jos käyttäjä on jo avannut sen tai sen projektin.
+    /// Ei koskaan avaa uutta ikkunaa eikä mitään tiedostopuiden ulkopuolelta.
+    fn remote_tab(&self, real: PathBuf, requested: &str, origin: &Origin) -> Result<(Rc<Win>, Rc<Tab>), String> {
+        if real.is_dir() {
+            return Err(crate::tr!("{requested} on hakemisto", "{requested} is a directory"));
+        }
+        if let Some((w, t)) = self.find_tab(&real) {
+            w.focus_tab(&t);
+            return Ok((w, t));
+        }
+        let win = self
+            .windows
+            .borrow()
+            .iter()
+            .filter(|w| w.root.as_ref().is_some_and(|r| real.starts_with(r)))
+            .max_by_key(|w| w.root.as_ref().map(|r| r.components().count()))
+            .cloned()
+            .ok_or_else(|| {
+                crate::tr!(
+                    "{requested}: ei auki hostin editorissa (kontti ei voi avata hostille muita kuin jo avattujen projektien tiedostoja)",
+                    "{requested}: not open in the host editor (a container can only open files of projects already open on the host)"
+                )
+            })?;
+        let tab = win.open_file(real, origin.guard())?;
+        Ok((win, tab))
+    }
+
     fn handle(self: &Rc<Self>, origin: &Origin, req: Request) -> Result<Value, String> {
+        let remote_denied = || {
+            crate::tr!(
+                "kontti ei voi avata hostin editoriin ikkunoita",
+                "a container cannot open windows in the host editor"
+            )
+        };
         match req {
             Request::Ping {} => Ok(json!("pong")),
+            Request::NewWindow {} if origin.is_remote() => Err(remote_denied()),
             Request::NewWindow {} => {
                 let win = self.new_window(None);
                 WidgetExt::activate_action(&win.window, "win.new-tab", None).ok();
                 Ok(json!({}))
+            }
+            Request::IsOpen { path } => {
+                // Ratkaisuvirhe (esim. mountin ulkopuolella) = ei auki: kysyjä ei opi siitä mitään.
+                let open = origin.resolve(&path).ok().is_some_and(|real| self.shows(&real));
+                Ok(json!({ "open": open }))
+            }
+            Request::Open { path, line, end_line } if origin.is_remote() => {
+                let real = origin.resolve(&path)?;
+                let (win, tab) = self.remote_tab(real.clone(), &path, origin)?;
+                if let Some(l) = line {
+                    tab.goto(l, end_line);
+                }
+                win.window.present();
+                Ok(json!({ "path": origin.to_origin(&real) }))
             }
             Request::Open { path, line, end_line } => {
                 let real = origin.resolve(&path)?;
@@ -154,8 +209,14 @@ impl App {
                 if real.is_dir() {
                     return Err(crate::tr!("{path} on hakemisto", "{path} is a directory"));
                 }
-                let (_, tab) = self.open_path(real, None, None, origin.guard())?;
-                let tab = tab.expect("tiedostolle palautetaan välilehti");
+                let tab = if origin.is_remote() {
+                    let (win, tab) = self.remote_tab(real, &path, origin)?;
+                    win.window.present();
+                    tab
+                } else {
+                    let (_, tab) = self.open_path(real, None, None, origin.guard())?;
+                    tab.expect("tiedostolle palautetaan välilehti")
+                };
                 tab.add_highlight(start_line, end_line, note.as_deref())?;
                 Ok(json!({ "line_count": tab.line_count() }))
             }

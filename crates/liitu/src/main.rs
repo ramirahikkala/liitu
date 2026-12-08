@@ -40,8 +40,9 @@ Käyttö:
   liitu -- -tiedosto         polku, joka alkaa viivalla
 
 Editori käynnistyy taustalle ensimmäisellä kerralla; seuraavat avaukset
-menevät samaan prosessiin. Kontissa (jos /run/liitu on olemassa) avaukset
-menevät hostin editoriin.
+menevät samaan prosessiin. Kontissa (jos /run/liitu on olemassa) pyyntö
+menee hostin editoriin, jos tiedosto näkyy siellä jo (välilehti tai avoin
+projektikansio); muuten käytetään kontin omaa editoria.
 
 Ympäristö:
   LIITU_SOCKET   käytä tätä socketia
@@ -62,8 +63,9 @@ Usage:
   liitu -- -file             a path starting with a dash
 
 The editor starts in the background the first time; later opens go to the
-same process. In a container (if /run/liitu exists) opens go to the host
-editor.
+same process. In a container (if /run/liitu exists) a request goes to the host
+editor if the file is already visible there (a tab or an open project folder);
+otherwise the container's own editor is used.
 
 Environment:
   LIITU_SOCKET   use this socket

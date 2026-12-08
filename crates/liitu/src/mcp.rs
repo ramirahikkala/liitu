@@ -3,7 +3,8 @@
 //!
 //! Editoriin itseensä ei tule AI-koodia: tämä on ohut silta, joka kääntää
 //! MCP-työkalukutsut socket-protokollan pyynnöiksi. Toimii samoin hostilla ja
-//! kontissa (kontissa yhteys kulkee devenvin liittämän socketin kautta).
+//! kontissa: kontissa pyyntö menee hostin editoriin, jos tiedosto on jo auki
+//! siellä (devenvin liittämä socket), muuten kontin omaan editoriin.
 
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -32,7 +33,7 @@ fn tools() -> Value {
         },
         {
             "name": "highlight",
-            "description": "Highlight a range of lines in a file in the user's editor (opening it if needed) and scroll to it, optionally with a short note shown under the editor. Use this to point the user at code you are talking about. Highlights accumulate until cleared.",
+            "description": "Highlight a range of lines in a file in the user's editor (opening it if needed) and scroll to it, optionally with a short note shown under the editor. Use this to point the user at code you are talking about. Highlights accumulate until cleared. Inside a dev container, goes to the user's host editor if the file is already open there, otherwise to the container's own editor.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -56,7 +57,7 @@ fn tools() -> Value {
         },
         {
             "name": "get_editor_state",
-            "description": "Return what the user has open in the editor: open files (with unsaved-changes flags), the active file, cursor line and the current selection (text included). Useful when the user says 'this function' or 'the selected code'.",
+            "description": "Return what the user has open in the editor: open files (with unsaved-changes flags), the active file, cursor line and the current selection (text included). Useful when the user says 'this function' or 'the selected code'. Inside a dev container there can be two editors: the result then has host_editor (the user's own editor on the host) and container_editor, each with its own state; look for the selection in both.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
         }
     ])
@@ -77,8 +78,7 @@ fn call_tool(name: &str, args: &Value) -> Result<String, String> {
     };
     req.validate()?;
     let may_start = matches!(req, Request::Open { .. } | Request::Highlight { .. });
-    let mut conn = client::connect(may_start)?;
-    let resp = conn.call(&req).map_err(|e| e.to_string())?;
+    let resp = client::Router::new().send(&req, may_start)?;
     if resp.ok {
         let result = resp.result.unwrap_or(Value::Null);
         Ok(serde_json::to_string_pretty(&result).unwrap_or_default())

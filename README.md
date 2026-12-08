@@ -172,7 +172,10 @@ Tools:
 
 ## Containers
 
-Running `liitu file` or `liitu mcp` inside a dev container talks to the editor on the host.
+Inside a dev container, `liitu file` and `liitu mcp` use two editors. If the file is
+already visible in your editor on the host (open in a tab, or inside a project folder open
+in a window's file tree), the request goes to the host editor. Otherwise the container
+starts and uses its own editor.
 
 ```
  CONTAINER                                HOST
@@ -187,8 +190,13 @@ Running `liitu file` or `liitu mcp` inside a dev container talks to the editor o
   mounts, resolved with **realpath on the host**, and checked to be inside that
   container's mounts. Symlinks pointing outside a mount and dangling symlinks are
   rejected.
+- **Host editor access is limited, and the host enforces it:** a container can highlight,
+  scroll, clear highlights and read the state/selection only for files you have already
+  opened, or files inside a project folder you have open. It can never open a new window,
+  a folder, or a file outside those trees.
 - **Isolation:** a container sees only files inside its own mounts in
-  `get_editor_state`, shown with container paths.
+  `get_editor_state`, shown with container paths. Inside a container, `get_editor_state`
+  returns `host_editor` and `container_editor` side by side.
 - **Save re-check:** a file opened from a container is checked again before it is saved.
 - **Protocol:** one JSON line per request, at most 64 KB; unknown fields and commands are
   rejected.
@@ -209,8 +217,11 @@ Running `liitu file` or `liitu mcp` inside a dev container talks to the editor o
 5. The container user's uid must be allowed to connect to the socket: use the same uid as
    the host user, or set the directory permissions to match.
 
-When `/run/liitu` exists, the client never starts an editor inside the container. It
-reports an error if the host editor isn't running.
+The client asks the host editor (`is_open`) whether the path is visible there. If the
+host editor isn't running or the path isn't visible, the client uses the container's own
+editor and starts it if needed. The static client-only build can't start an editor, so it
+reports an error in that case; install the full build in the container for the hybrid
+mode.
 
 ## Project structure
 
