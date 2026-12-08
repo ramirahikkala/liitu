@@ -23,6 +23,14 @@ pub enum Mode {
     Files,
     /// Teksti projektin tiedostoista
     Text,
+    /// Kuten Text, lisäksi korvausrivi
+    Replace,
+}
+
+impl Mode {
+    fn is_text(self) -> bool {
+        matches!(self, Mode::Text | Mode::Replace)
+    }
 }
 
 /// Nykyinen tiedosto symbolihakua varten: (teksti, kielitunniste, polku).
@@ -113,6 +121,11 @@ pub struct QuickOpen {
     symbols: RefCell<Option<Vec<symbols::Symbol>>>,
     search_gen: Cell<u64>,
     search_timer: RefCell<Option<glib::SourceId>>,
+    replace_row: gtk::Box,
+    replace_entry: gtk::Entry,
+    replace_btn: gtk::Button,
+    /// Onko polulla tallentamattomia muutoksia välilehdessä (niitä ei korvata levyllä)
+    is_dirty: RefCell<Option<Box<dyn Fn(&Path) -> bool>>>,
 }
 
 impl QuickOpen {
@@ -139,10 +152,21 @@ impl QuickOpen {
             .max_content_height(440)
             .build();
         let hint = gtk::Label::builder().xalign(0.0).css_classes(["liitu-quickopen-hint"]).build();
+        let replace_entry = gtk::Entry::builder()
+            .placeholder_text(crate::tr!("Korvaa tällä…", "Replace with…"))
+            .hexpand(true)
+            .build();
+        let replace_btn = gtk::Button::with_label(crate::trs!("Korvaa kaikki", "Replace all"));
+        replace_btn.set_sensitive(false);
+        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        replace_row.append(&replace_entry);
+        replace_row.append(&replace_btn);
+        replace_row.set_visible(false);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
         content.add_css_class("liitu-quickopen");
         content.set_width_request(640);
         content.append(&entry);
+        content.append(&replace_row);
         content.append(&scroller);
         content.append(&hint);
         let popover = gtk::Popover::builder()
@@ -171,7 +195,30 @@ impl QuickOpen {
             symbols: RefCell::new(None),
             search_gen: Cell::new(0),
             search_timer: RefCell::new(None),
+            replace_row,
+            replace_entry,
+            replace_btn,
+            is_dirty: RefCell::new(None),
         });
+        let w = Rc::downgrade(&qo);
+        qo.replace_btn.connect_clicked(move |_| {
+            if let Some(q) = w.upgrade() {
+                q.replace_all();
+            }
+        });
+        // Esc korvauskentässä sulkee
+        let keys = gtk::EventControllerKey::new();
+        let w = Rc::downgrade(&qo);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape {
+                if let Some(q) = w.upgrade() {
+                    q.popover.popdown();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        qo.replace_entry.add_controller(keys);
 
         let w = Rc::downgrade(&qo);
         qo.entry.connect_search_changed(move |_| {
@@ -229,6 +276,45 @@ impl QuickOpen {
         qo
     }
 
+    pub fn set_dirty_check(&self, f: impl Fn(&Path) -> bool + 'static) {
+        *self.is_dirty.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Korvaa kaikki osumat projektin tiedostoissa levyllä. Avoimet, muuttamattomat
+    /// välilehdet päivittyvät tiedostovahdin kautta; tallentamattomat ohitetaan.
+    fn replace_all(self: &Rc<Self>) {
+        let Some(base) = self.base.borrow().clone() else { return };
+        let query = self.entry.text().trim().to_string();
+        let repl = self.replace_entry.text().to_string();
+        if query.chars().count() < 2 {
+            return;
+        }
+        let files = match search::files_matching(&base, &query) {
+            Ok(f) => f,
+            Err(e) => return self.hint.set_text(&e),
+        };
+        let dirty = self.is_dirty.borrow();
+        let skip = |p: &Path| dirty.as_ref().is_some_and(|f| f(p));
+        let (hits, changed, skipped) = search::replace_in_files(&files, &query, &repl, &skip);
+        drop(dirty);
+        let mut msg = crate::tr!("Korvattiin {} osumaa {} tiedostossa", "Replaced {} matches in {} files", hits, changed);
+        if !skipped.is_empty() {
+            msg += &crate::tr!(
+                " · ohitettiin {} tallentamatonta tiedostoa",
+                " · skipped {} files with unsaved changes",
+                skipped.len()
+            );
+        }
+        self.refilter();
+        // Haku tyhjenee korvauksen jälkeen; näytetään tulos sen sijaan
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            if let Some(q) = weak.upgrade() {
+                q.hint.set_text(&msg);
+            }
+        });
+    }
+
     /// Avaa haun. `base`: hakemisto, jonka tiedostoista haetaan.
     pub fn show(
         self: &Rc<Self>,
@@ -245,8 +331,9 @@ impl QuickOpen {
         *self.base.borrow_mut() = base.clone();
         self.entry.set_placeholder_text(Some(&match mode {
             Mode::Files => crate::tr!("Etsi tiedosto…   @symboli · :rivi · nimi:rivi", "Find file…   @symbol · :line · name:line"),
-            Mode::Text => crate::tr!("Hae projektin tiedostoista…", "Search in project files…"),
+            Mode::Text | Mode::Replace => crate::tr!("Hae projektin tiedostoista…", "Search in project files…"),
         }));
+        self.replace_row.set_visible(mode == Mode::Replace);
         if let (Mode::Files, Some(base)) = (mode, base) {
             let stale = match &*self.index.borrow() {
                 Some(i) => i.base != base || i.loaded.elapsed() > Duration::from_secs(5),
@@ -295,7 +382,7 @@ impl QuickOpen {
 
     fn refilter(self: &Rc<Self>) {
         let text = self.entry.text();
-        if self.mode.get() == Mode::Text {
+        if self.mode.get().is_text() {
             return self.schedule_text_search(text.to_string());
         }
         if let Some(q) = text.trim_start().strip_prefix('@') {
@@ -347,6 +434,7 @@ impl QuickOpen {
         let Some(base) = self.base.borrow().clone() else {
             return self.set_rows(Vec::new(), Vec::new(), &crate::tr!("Ei kansiota, josta hakea", "No folder to search"));
         };
+        self.replace_btn.set_sensitive(false);
         if query.trim().chars().count() < 2 {
             return self.set_rows(Vec::new(), Vec::new(), &crate::tr!("Kirjoita vähintään 2 merkkiä", "Type at least 2 characters"));
         }
@@ -381,6 +469,14 @@ impl QuickOpen {
                         if files.len() == 1 { crate::tr!("1 tiedostossa", "1 file") } else { crate::tr!("{} tiedostossa", "{} files", files.len()) }
                     )
                 };
+                q.replace_btn.set_sensitive(!matches.is_empty());
+                q.replace_btn.set_label(&if matches.is_empty() || truncated {
+                    crate::tr!("Korvaa kaikki", "Replace all")
+                } else if files.len() == 1 {
+                    crate::tr!("Korvaa kaikki (1 tiedosto)", "Replace all (1 file)")
+                } else {
+                    crate::tr!("Korvaa kaikki ({} tiedostoa)", "Replace all ({} files)", files.len())
+                });
                 let mut rows = Vec::new();
                 let mut items = Vec::new();
                 for m in &matches {
@@ -400,7 +496,7 @@ impl QuickOpen {
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
-        let text_mode = self.mode.get() == Mode::Text;
+        let text_mode = self.mode.get().is_text();
         for (name, detail) in &rows {
             let name_l = gtk::Label::builder()
                 .use_markup(true)

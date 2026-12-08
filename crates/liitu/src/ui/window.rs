@@ -33,6 +33,9 @@ pub struct Win {
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
     search_settings: sourceview5::SearchSettings,
+    replace_row: gtk::Box,
+    replace_entry: gtk::Entry,
+    match_label: gtk::Label,
     status: gtk::Label,
     status_pos: gtk::Label,
     status_lang: gtk::Label,
@@ -67,6 +70,10 @@ impl Win {
         view_section.append(Some(crate::tr!("Esikatselu (md/html)", "Preview (md/html)").as_str()), Some("win.preview"));
         view_section.append(Some(crate::tr!("Näytä/piilota tiedostopuu", "Show/hide sidebar").as_str()), Some("win.toggle-sidebar"));
         view_section.append(Some(crate::tr!("Näytä/piilota minikartta", "Show/hide minimap").as_str()), Some("win.toggle-minimap"));
+        view_section.append(Some(crate::tr!("Rivitys", "Word wrap").as_str()), Some("win.toggle-wrap"));
+        view_section.append(Some(crate::tr!("Vertaa haaraan…", "Compare with branch…").as_str()), Some("win.compare-base"));
+        view_section.append(Some(crate::tr!("Suurenna tekstiä", "Zoom in").as_str()), Some("win.zoom-in"));
+        view_section.append(Some(crate::tr!("Pienennä tekstiä", "Zoom out").as_str()), Some("win.zoom-out"));
         view_section.append(Some(crate::tr!("Vaihda: tiedosto / diff", "Toggle: file / diff").as_str()), Some("win.show-diff"));
         view_section.append(Some(crate::tr!("Näytä muutos kursorin rivillä", "Show change at cursor").as_str()), Some("win.peek-change"));
         view_section.append(Some(crate::tr!("Seuraava muutos", "Next change").as_str()), Some("win.next-change"));
@@ -89,10 +96,65 @@ impl Win {
             .placeholder_text(crate::tr!("Etsi (Enter = seuraava, Shift+Enter = edellinen)", "Find (Enter = next, Shift+Enter = previous)"))
             .width_chars(40)
             .build();
-        let search_bar = gtk::SearchBar::builder().child(&search_entry).show_close_button(true).build();
-        search_bar.connect_entry(&search_entry);
+        let win_cell: Rc<RefCell<Weak<Win>>> = Rc::new(RefCell::new(Weak::new()));
         let search_settings = sourceview5::SearchSettings::new();
         search_settings.set_wrap_around(true);
+        // Haun valinnat: kirjainkoko, kokonaiset sanat, säännöllinen lauseke
+        let toggle = |label: &str, tip: String, prop: &str| {
+            let b = gtk::ToggleButton::builder().label(label).tooltip_text(tip).css_classes(["flat", "liitu-search-toggle"]).build();
+            b.bind_property("active", &search_settings, prop).sync_create().bidirectional().build();
+            b
+        };
+        let case_btn = toggle("Aa", crate::tr!("Kirjainkoko", "Match case"), "case-sensitive");
+        let word_btn = toggle("ab", crate::tr!("Kokonaiset sanat", "Whole words"), "at-word-boundaries");
+        let regex_btn = toggle(".*", crate::tr!("Säännöllinen lauseke", "Regular expression"), "regex-enabled");
+        let match_label = gtk::Label::builder().css_classes(["liitu-match-count"]).width_chars(9).build();
+        let find_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        find_row.append(&search_entry);
+        find_row.append(&match_label);
+        find_row.append(&case_btn);
+        find_row.append(&word_btn);
+        find_row.append(&regex_btn);
+        let replace_entry = gtk::Entry::builder()
+            .placeholder_text(crate::tr!("Korvaa (regex: \\1 viittaa ryhmään)", "Replace (regex: \\1 refers to a group)"))
+            .width_chars(40)
+            .build();
+        let replace_one = gtk::Button::with_label(crate::trs!("Korvaa", "Replace"));
+        let replace_all = gtk::Button::with_label(crate::trs!("Korvaa kaikki", "Replace all"));
+        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        replace_row.append(&replace_entry);
+        replace_row.append(&replace_one);
+        replace_row.append(&replace_all);
+        replace_row.set_visible(false);
+        let wc = win_cell.clone();
+        replace_one.connect_clicked(move |_| {
+            if let Some(w) = wc.borrow().upgrade() {
+                w.replace_current();
+            }
+        });
+        let wc = win_cell.clone();
+        replace_all.connect_clicked(move |_| {
+            if let Some(w) = wc.borrow().upgrade() {
+                w.replace_all();
+            }
+        });
+        let wc = win_cell.clone();
+        replace_entry.connect_activate(move |_| {
+            if let Some(w) = wc.borrow().upgrade() {
+                w.replace_current();
+            }
+        });
+        let wc = win_cell.clone();
+        search_settings.connect_notify_local(None, move |_, _| {
+            if let Some(w) = wc.borrow().upgrade() {
+                w.update_match_count();
+            }
+        });
+        let search_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        search_box.append(&find_row);
+        search_box.append(&replace_row);
+        let search_bar = gtk::SearchBar::builder().child(&search_box).show_close_button(true).build();
+        search_bar.connect_entry(&search_entry);
 
         let notebook = gtk::Notebook::builder()
             .scrollable(true)
@@ -117,7 +179,17 @@ impl Win {
             .build();
         let status_pos = gtk::Label::new(None);
         let status_lang = gtk::Label::new(None);
-        let status_branch = gtk::Label::builder().css_classes(["liitu-branch"]).build();
+        let status_branch = gtk::Label::builder()
+            .css_classes(["liitu-branch"])
+            .tooltip_text(crate::tr!("Vertaa haaraan… (muutosmerkit ja muutoslista)", "Compare with branch… (change markers and changes list)"))
+            .build();
+        let click = gtk::GestureClick::new();
+        click.connect_released(|g, _, _, _| {
+            if let Some(w) = g.widget() {
+                WidgetExt::activate_action(&w, "win.compare-base", None).ok();
+            }
+        });
+        status_branch.add_controller(click);
         let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 18);
         statusbar.add_css_class("liitu-statusbar");
         statusbar.append(&status);
@@ -128,7 +200,6 @@ impl Win {
         let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
         vbox.append(&search_bar);
 
-        let win_cell: Rc<RefCell<Weak<Win>>> = Rc::new(RefCell::new(Weak::new()));
         let sidebar = root.as_ref().map(|r| {
             let (wc, wc2, wc3, wc4) = (win_cell.clone(), win_cell.clone(), win_cell.clone(), win_cell.clone());
             super::tree::build(
@@ -166,7 +237,7 @@ impl Win {
                 }),
             )
         });
-        let palette = app.palette;
+        let palette = app.palette();
         let history = root.as_ref().filter(|r| crate::git::repo_root_of_dir(r).is_some()).map(|r| {
             let wc = win_cell.clone();
             super::history::build(r, palette, move |repo, hash, summary, pin| {
@@ -263,6 +334,12 @@ impl Win {
                 }
             },
         );
+        let wc = win_cell.clone();
+        quick_open.set_dirty_check(move |p| {
+            wc.borrow().upgrade().is_some_and(|w| {
+                w.tabs.borrow().iter().any(|t| t.buffer.is_modified() && t.path.borrow().as_deref() == Some(p))
+            })
+        });
         window.add_css_class("liitu");
 
         let win = Rc::new(Win {
@@ -279,6 +356,9 @@ impl Win {
             search_bar,
             search_entry,
             search_settings,
+            replace_row,
+            replace_entry: replace_entry.clone(),
+            match_label,
             status,
             status_pos,
             status_lang,
@@ -289,6 +369,22 @@ impl Win {
             untitled_counter: Cell::new(0),
         });
         *win_cell.borrow_mut() = Rc::downgrade(&win);
+        if let Some(sb) = &win.sidebar {
+            // Uudelleennimetty tiedosto tai kansio: avoimet välilehdet uuteen polkuun
+            let weak = Rc::downgrade(&win);
+            sb.set_on_renamed(move |old, new| {
+                let Some(w) = weak.upgrade() else { return };
+                for t in w.tabs() {
+                    let p = t.path.borrow().clone();
+                    if let Some(rest) = p.as_ref().and_then(|p| p.strip_prefix(&old).ok()) {
+                        let np = if rest.as_os_str().is_empty() { new.clone() } else { new.join(rest) };
+                        t.set_path(np);
+                        t.after_path_change();
+                    }
+                }
+                w.update_title();
+            });
+        }
         win.connect_signals();
         // Git-tila päivittyy myös itsestään, kun ikkuna on aktiivinen
         let weak = Rc::downgrade(&win);
@@ -299,6 +395,8 @@ impl Win {
                     sb.refresh();
                 }
             }
+            // Istunto talteen kaatumisen varalta (kirjoitetaan vain, jos se muuttui)
+            w.save_session();
             glib::ControlFlow::Continue
         });
         win.add_actions();
@@ -315,6 +413,10 @@ impl Win {
                 w.update_statusbar_for(tab.as_deref());
                 if let Some(t) = &tab {
                     t.git_refresh();
+                    // Puu seuraa aktiivista välilehteä
+                    if let (Some(sb), Some(p)) = (&w.sidebar, t.path.borrow().as_ref()) {
+                        sb.reveal(p);
+                    }
                 }
                 if let Some(t) = tab {
                     if w.search_bar.is_search_mode() {
@@ -380,6 +482,7 @@ impl Win {
             if let Some(w) = w.upgrade() {
                 if !bar.is_search_mode() {
                     w.search_settings.set_search_text(None);
+                    w.replace_row.set_visible(false);
                     if let Some(t) = w.current_tab() {
                         t.view.grab_focus();
                     }
@@ -435,6 +538,14 @@ impl Win {
         let w = Rc::downgrade(self);
         self.window.connect_destroy(move |_| {
             if let Some(w) = w.upgrade() {
+                // "Sulje tallentamatta": varmuuskopiot pois, muuten ne jäävät palautettaviksi
+                if w.force_close.get() {
+                    for t in w.tabs.borrow().iter() {
+                        t.drop_backup();
+                        t.buffer.set_modified(false);
+                    }
+                }
+                w.save_session();
                 if let Some(app) = w.app.upgrade() {
                     app.remove_window(&w);
                 }
@@ -534,6 +645,18 @@ impl Win {
                 w.close_tab(&t);
             }
         });
+        self.add_action("replace", |w| {
+            WidgetExt::activate_action(&w.window, "win.find", None).ok();
+            w.replace_row.set_visible(true);
+        });
+        self.add_action("replace-in-project", |w| {
+            let sel = w
+                .current_tab()
+                .and_then(|t| t.buffer.selection_bounds().map(|(s, e)| t.buffer.text(&s, &e, false).to_string()))
+                .filter(|s| !s.contains('\n'))
+                .unwrap_or_default();
+            w.show_quick_open(QuickMode::Replace, &sel);
+        });
         self.add_action("find", |w| {
             if let Some(t) = w.current_tab() {
                 if let Some((s, e)) = t.buffer.selection_bounds() {
@@ -594,6 +717,21 @@ impl Win {
                 w.show_status(mode.label());
             }
         });
+        for (name, delta) in [("zoom-in", 1.0), ("zoom-out", -1.0), ("zoom-reset", 0.0)] {
+            self.add_action(name, move |w| {
+                if let Some(app) = w.app.upgrade() {
+                    let size = app.zoom(delta);
+                    w.show_status(&crate::tr!("Tekstikoko {} pt", "Text size {} pt", size));
+                }
+            });
+        }
+        self.add_action("compare-base", |w| w.choose_compare_base());
+        self.add_action("toggle-wrap", |w| {
+            if let Some(t) = w.current_tab() {
+                let on = t.toggle_wrap();
+                w.show_status(if on { crate::trs!("Rivitys päällä", "Word wrap on") } else { crate::trs!("Rivitys pois", "Word wrap off") });
+            }
+        });
         self.add_action("toggle-minimap", |w| {
             let visible = !w.minimap.get();
             w.minimap.set(visible);
@@ -612,7 +750,7 @@ impl Win {
         let app = self.app.upgrade();
         TabOptions {
             scheme: app.as_ref().and_then(|a| a.scheme.borrow().clone()),
-            palette: app.as_ref().map(|a| a.palette).unwrap_or(&super::theme::LIITUTAULU),
+            palette: app.as_ref().map(|a| a.palette()).unwrap_or(&super::theme::LIITUTAULU),
             blame_mode: app.as_ref().map(|a| a.blame_mode.get()).unwrap_or_default(),
             minimap: self.minimap.get(),
         }
@@ -650,6 +788,84 @@ impl Win {
         if let Some(f) = focus {
             f.grab_focus();
         }
+    }
+
+    /// Vertailuhaaran valinta: HEAD (commitoimattomat) tai haara, kuten PR:ssä.
+    fn choose_compare_base(self: &Rc<Self>) {
+        let repo = self
+            .current_tab()
+            .and_then(|t| t.path.borrow().as_deref().and_then(crate::git::repo_root))
+            .or_else(|| self.root.as_deref().and_then(crate::git::repo_root_of_dir));
+        let Some(repo) = repo else {
+            return self.show_status(&crate::tr!("Ei git-repoa", "Not a git repository"));
+        };
+        let current = crate::git::base();
+        let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["liitu-base-list"]).build();
+        let mut choices: Vec<Option<String>> = vec![None];
+        choices.extend(crate::git::branches(&repo).into_iter().map(Some));
+        for c in &choices {
+            let text = match c {
+                None => crate::tr!("HEAD – commitoimattomat muutokset", "HEAD – uncommitted changes"),
+                Some(b) => b.clone(),
+            };
+            let mark = if *c == current { "✓ " } else { "   " };
+            let l = gtk::Label::builder().label(format!("{mark}{text}")).xalign(0.0).build();
+            list.append(&l);
+        }
+        let sc = gtk::ScrolledWindow::builder()
+            .child(&list)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(360)
+            .min_content_width(260)
+            .build();
+        let title = gtk::Label::builder()
+            .label(crate::tr!("Vertaa haaraan", "Compare with"))
+            .xalign(0.0)
+            .css_classes(["liitu-tree-title"])
+            .build();
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        b.append(&title);
+        b.append(&sc);
+        let pop = gtk::Popover::builder().child(&b).position(gtk::PositionType::Top).build();
+        pop.set_parent(&self.status_branch);
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        let (w, p) = (Rc::downgrade(self), pop.downgrade());
+        list.connect_row_activated(move |_, row| {
+            let choice = choices.get(row.index().max(0) as usize).cloned().flatten();
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
+            if let Some(w) = w.upgrade() {
+                w.set_compare_base(choice);
+            }
+        });
+        pop.popup();
+    }
+
+    pub fn set_compare_base(&self, base: Option<String>) {
+        crate::git::set_base(base.clone());
+        // Kaikki ikkunat ja välilehdet vertaavat uuteen kohtaan
+        if let Some(app) = self.app.upgrade() {
+            app.refresh_all_git();
+        }
+        self.show_status(&match base {
+            Some(b) => crate::tr!("Verrataan haaraan {}", "Comparing with {}", b),
+            None => crate::tr!("Verrataan HEADiin (commitoimattomat muutokset)", "Comparing with HEAD (uncommitted changes)"),
+        });
+    }
+
+    pub fn refresh_all_tabs_git(&self) {
+        for t in self.tabs.borrow().iter() {
+            t.git_refresh();
+        }
+        if let Some(sb) = &self.sidebar {
+            sb.refresh();
+        }
+        self.update_statusbar_for(self.current_tab().as_deref());
     }
 
     fn refresh_git(&self) {
@@ -711,6 +927,12 @@ impl Win {
     pub fn change_select(&self, n: i32) {
         if let Some(sb) = &self.sidebar {
             sb.select_change(n);
+        }
+    }
+
+    pub fn tree_file_menu(&self, pos: u32) {
+        if let Some(sb) = &self.sidebar {
+            sb.file_menu(pos);
         }
     }
 
@@ -792,6 +1014,12 @@ impl Win {
             self.status_branch.set_text("");
             return;
         };
+        if let Some(info) = t.image_info() {
+            self.status_pos.set_text(&info);
+            self.status_lang.set_text(crate::trs!("Kuva", "Image"));
+            self.status_branch.set_text(&branch_label(t.branch()));
+            return;
+        }
         let iter = t.buffer.iter_at_mark(&t.buffer.get_insert());
         let col = t.view.visual_column(&iter) + 1;
         let pos = match t.buffer.selection_bounds() {
@@ -806,7 +1034,7 @@ impl Win {
             crate::tr!("Sarkaimet", "Tabs")
         };
         self.status_lang.set_text(&format!("{lang} · {indent}"));
-        self.status_branch.set_text(&t.branch().map(|b| format!("⎇ {b}")).unwrap_or_default());
+        self.status_branch.set_text(&branch_label(t.branch()));
     }
 
     pub fn set_blame_mode(&self, mode: super::gitview::BlameMode) {
@@ -880,6 +1108,12 @@ impl Win {
     }
 
     fn load_tab(self: &Rc<Self>, path: PathBuf, guard: Option<Vec<PathBuf>>) -> Result<Rc<Tab>, String> {
+        if super::tab::is_image_path(&path) && path.is_file() {
+            let tab = Tab::new(Some(path.clone()), "", &self.tab_options(), 0);
+            tab.make_image_view(&path);
+            *tab.guard.borrow_mut() = guard;
+            return Ok(tab);
+        }
         let text = match std::fs::metadata(&path) {
             Ok(m) if m.len() > MAX_FILE_SIZE => {
                 return Err(crate::tr!("{}: liian suuri ({} Mt)", "{}: too large ({} MB)", path.display(), m.len() / 1_048_576));
@@ -896,6 +1130,95 @@ impl Win {
         let tab = Tab::new(Some(path), &text, &self.tab_options(), 0);
         *tab.guard.borrow_mut() = guard;
         Ok(tab)
+    }
+
+    /// Nykyiset välilehdet istunnoksi (näkyvässä järjestyksessä, diff/commit-näkymät pois).
+    fn session_snapshot(&self) -> super::session::WinSession {
+        let current = self.current_tab();
+        let mut s = super::session::WinSession::default();
+        for i in 0..self.notebook.n_pages() {
+            let Some(page) = self.notebook.nth_page(Some(i)) else { continue };
+            let Some(t) = self.tabs.borrow().iter().find(|t| t.root.upcast_ref::<gtk::Widget>() == &page).cloned() else { continue };
+            if !t.is_document() {
+                continue;
+            }
+            let path = t.path.borrow().clone();
+            if path.is_none() && !t.buffer.is_modified() {
+                continue; // tyhjä nimetön välilehti
+            }
+            if current.as_ref().is_some_and(|c| Rc::ptr_eq(c, &t)) {
+                s.active = s.tabs.len();
+            }
+            let backup = t.buffer.is_modified().then(|| {
+                t.write_backup_now();
+                t.backup_id()
+            });
+            s.tabs.push(super::session::TabSession { path, line: t.cursor_line(), backup });
+        }
+        s
+    }
+
+    /// Tallentaa kansion istunnon (vain kansioikkunoille).
+    pub fn save_session(&self) {
+        if !super::session::enabled() {
+            return;
+        }
+        if let Some(root) = &self.root {
+            super::session::save(root, &self.session_snapshot());
+        }
+    }
+
+    /// Palauttaa kansion välilehdet ja tallentamattomat muutokset.
+    pub fn restore_session(self: &Rc<Self>) {
+        if !super::session::enabled() {
+            return;
+        }
+        let Some(root) = self.root.clone() else { return };
+        let Some(s) = super::session::load(&root) else { return };
+        let mut restored = Vec::new();
+        for ts in &s.tabs {
+            let backup = ts.backup.as_deref().and_then(super::session::read_backup);
+            let tab = match &ts.path {
+                Some(p) if self.find_tab(p).is_some() => continue,
+                Some(p) if p.exists() || backup.is_some() => match self.load_tab(p.clone(), None) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                },
+                Some(_) => continue, // poistettu tiedosto ilman muutoksia
+                None => {
+                    let Some(b) = &backup else { continue };
+                    let n = self.untitled_counter.get() + 1;
+                    self.untitled_counter.set(n);
+                    let t = Tab::new(None, "", &self.tab_options(), n);
+                    if let Some(id) = &ts.backup {
+                        t.set_backup_id(id.clone());
+                    }
+                    t.apply_backup(b);
+                    self.add_tab(t.clone());
+                    restored.push(t);
+                    continue;
+                }
+            };
+            self.add_tab(tab.clone());
+            if let Some(b) = &backup {
+                tab.apply_backup(b);
+            }
+            if ts.line > 1 {
+                tab.goto(ts.line, None);
+            }
+            restored.push(tab);
+        }
+        if let Some(t) = restored.get(s.active).or(restored.last()) {
+            self.focus_tab(t);
+        }
+        let unsaved = restored.iter().filter(|t| t.buffer.is_modified()).count();
+        if unsaved > 0 {
+            self.show_status(&crate::tr!(
+                "Palautettiin {} välilehteä, joissa on tallentamattomia muutoksia",
+                "Restored {} tabs with unsaved changes",
+                unsaved
+            ));
+        }
     }
 
     pub fn open_file(self: &Rc<Self>, path: PathBuf, guard: Option<Vec<PathBuf>>) -> Result<Rc<Tab>, String> {
@@ -950,6 +1273,12 @@ impl Win {
                 }
             }
         });
+        let w = Rc::downgrade(self);
+        *tab.on_blame_click.borrow_mut() = Some(Box::new(move |repo, hash, summary| {
+            if let Some(w) = w.upgrade() {
+                w.show_commit(repo, hash, summary, false);
+            }
+        }));
         let t = Rc::downgrade(&tab);
         tab.buffer.connect_end_user_action(move |_| {
             if let Some(t) = t.upgrade() {
@@ -1098,6 +1427,8 @@ impl Win {
     }
 
     fn remove_tab(&self, tab: &Rc<Tab>) {
+        // Suljettu välilehti: muutokset joko tallennettiin tai hylättiin
+        tab.drop_backup();
         self.tabs.borrow_mut().retain(|t| !Rc::ptr_eq(t, tab));
         if let Some(n) = self.notebook.page_num(&tab.root) {
             self.notebook.remove_page(Some(n));
@@ -1147,6 +1478,52 @@ impl Win {
         });
     }
 
+    fn update_match_count(&self) {
+        let Some(tab) = self.current_tab() else { return self.match_label.set_text("") };
+        if self.search_settings.search_text().is_none() || !self.search_bar.is_search_mode() {
+            return self.match_label.set_text("");
+        }
+        let ctx = tab.search_context(&self.search_settings);
+        let total = ctx.occurrences_count();
+        let pos = tab.buffer.selection_bounds().map(|(s, e)| ctx.occurrence_position(&s, &e)).unwrap_or(0);
+        self.match_label.set_text(&match total {
+            -1 => String::new(), // lasketaan vielä
+            0 => crate::tr!("ei osumia", "no results"),
+            n if pos > 0 => format!("{pos}/{n}"),
+            n => crate::tr!("{} osumaa", "{} matches", n),
+        });
+    }
+
+    /// Korvaa valitun osuman (jos valinta on osuma) ja siirtyy seuraavaan.
+    fn replace_current(&self) {
+        let Some(tab) = self.current_tab() else { return };
+        let ctx = tab.search_context(&self.search_settings);
+        let repl = self.replace_entry.text();
+        if let Some((mut s, mut e)) = tab.buffer.selection_bounds() {
+            if ctx.occurrence_position(&s, &e) > 0 {
+                tab.buffer.begin_user_action();
+                if let Err(err) = ctx.replace(&mut s, &mut e, &repl) {
+                    self.show_status(&err.to_string());
+                }
+                tab.buffer.end_user_action();
+            }
+        }
+        self.find(true, false);
+    }
+
+    fn replace_all(&self) {
+        let Some(tab) = self.current_tab() else { return };
+        let ctx = tab.search_context(&self.search_settings);
+        let repl = self.replace_entry.text();
+        tab.buffer.begin_user_action();
+        match ctx.replace_all(&repl) {
+            Ok(n) => self.show_status(&crate::tr!("Korvattiin {} osumaa", "Replaced {} matches", n)),
+            Err(err) => self.show_status(&err.to_string()),
+        }
+        tab.buffer.end_user_action();
+        self.update_match_count();
+    }
+
     fn find(&self, forward: bool, from_selection_start: bool) {
         let Some(tab) = self.current_tab() else { return };
         let ctx = tab.search_context(&self.search_settings);
@@ -1166,6 +1543,7 @@ impl Win {
             buf.select_range(&s, &e);
             tab.view.scroll_to_mark(&buf.get_insert(), 0.1, false, 0.0, 0.0);
         }
+        self.update_match_count();
     }
 
     fn open_html_preview(&self, tab: &Tab) {
@@ -1222,4 +1600,14 @@ impl Win {
         self.window.set_title(Some(&parts.join(" — ")));
     }
 
+}
+
+/// Tilarivin haara, ja vertailuhaara, jos sellainen on valittu: "⎇ feature ↔ main".
+fn branch_label(branch: Option<String>) -> String {
+    match (branch, crate::git::base()) {
+        (Some(b), Some(base)) => format!("⎇ {b} ↔ {base}"),
+        (Some(b), None) => format!("⎇ {b}"),
+        (None, Some(base)) => format!("↔ {base}"),
+        (None, None) => String::new(),
+    }
 }

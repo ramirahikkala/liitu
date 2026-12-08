@@ -65,6 +65,9 @@ struct State {
     refreshing: std::cell::Cell<bool>,
     /// Viimeksi näytetty muutoslista: rakennetaan uudelleen vain, jos se muuttui
     shown_changes: RefCell<Vec<(PathBuf, FileStatus)>>,
+    on_open: Rc<dyn Fn(PathBuf)>,
+    /// Tiedosto nimettiin uudelleen (avoin välilehti seuraa)
+    on_renamed: RefCell<Option<Rc<dyn Fn(PathBuf, PathBuf)>>>,
     /// Valinnan palautus uudelleenrakennuksessa ei avaa tiedostoa
     restoring: std::cell::Cell<bool>,
 }
@@ -117,6 +120,11 @@ impl State {
     fn rebuild_changes(&self, entries: &[(PathBuf, FileStatus)]) {
         let shown: Vec<_> = entries.iter().filter(|(p, _)| p.starts_with(&self.root)).collect();
         let new: Vec<(PathBuf, FileStatus)> = shown.iter().map(|(p, s)| (p.clone(), *s)).collect();
+        self.changes_section.set_visible(!shown.is_empty());
+        self.changes_title.set_text(&match crate::git::base() {
+            Some(b) => crate::tr!("MUUTOKSET vs {}  {}", "CHANGES vs {}  {}", b, shown.len()),
+            None => crate::tr!("MUUTOKSET  {}", "CHANGES  {}", shown.len()),
+        });
         if *self.shown_changes.borrow() == new {
             return; // ei muutoksia: valinta ja fokus säilyvät
         }
@@ -126,8 +134,6 @@ impl State {
         while let Some(child) = self.changes_list.first_child() {
             self.changes_list.remove(&child);
         }
-        self.changes_section.set_visible(!shown.is_empty());
-        self.changes_title.set_text(&crate::tr!("MUUTOKSET  {}", "CHANGES  {}", shown.len()));
         let base = self.repo.as_deref().unwrap_or(&self.root);
         for (path, st) in shown {
             let rel = path.strip_prefix(base).unwrap_or(path);
@@ -195,9 +201,184 @@ pub struct Sidebar {
     pub widget: gtk::Widget,
     state: Rc<State>,
     list: gtk::ListView,
+    /// Ohjelmallinen valinta (puu seuraa välilehteä) ei avaa esikatselua
+    quiet: Rc<std::cell::Cell<bool>>,
+    reveal_gen: Rc<std::cell::Cell<u64>>,
+}
+
+fn row_path(row: &gtk::TreeListRow) -> Option<PathBuf> {
+    let info = row.item().and_downcast::<gio::FileInfo>()?;
+    info_file(&info).and_then(|f| f.path())
+}
+
+/// Tiedostonimen tarkistus: ei polkuja eikä tyhjää.
+fn valid_name(name: &str) -> Result<&str, String> {
+    let n = name.trim();
+    if n.is_empty() || n == "." || n == ".." || n.contains('/') || n.contains('\0') {
+        return Err(crate::tr!("Virheellinen nimi", "Invalid name"));
+    }
+    Ok(n)
+}
+
+/// Luo tiedoston tai kansion `dir`-kansioon. Olemassa olevaa ei korvata.
+pub fn create_entry(dir: &Path, name: &str, is_dir: bool) -> Result<PathBuf, String> {
+    let p = dir.join(valid_name(name)?);
+    if p.exists() {
+        return Err(crate::tr!("{} on jo olemassa", "{} already exists", p.display()));
+    }
+    if is_dir {
+        std::fs::create_dir(&p).map_err(|e| e.to_string())?;
+    } else {
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&p).map_err(|e| e.to_string())?;
+    }
+    Ok(p)
+}
+
+/// Nimeää tiedoston tai kansion uudelleen samassa kansiossa.
+pub fn rename_entry(path: &Path, name: &str) -> Result<PathBuf, String> {
+    let dir = path.parent().ok_or(crate::tr!("Virheellinen polku", "Invalid path"))?;
+    let new = dir.join(valid_name(name)?);
+    if new == path {
+        return Ok(new);
+    }
+    if new.exists() {
+        return Err(crate::tr!("{} on jo olemassa", "{} already exists", new.display()));
+    }
+    std::fs::rename(path, &new).map_err(|e| e.to_string())?;
+    Ok(new)
+}
+
+/// Tiedostopuun valikko: uusi tiedosto/kansio, nimeä uudelleen, roskakoriin, kopioi polku.
+fn show_file_menu(st: &Rc<State>, anchor: &gtk::Widget, path: &Path, x: f64, y: f64) {
+    let is_dir = path.is_dir();
+    let is_root = path == st.root;
+    let dir = if is_dir { path.to_path_buf() } else { path.parent().map(Path::to_path_buf).unwrap_or_else(|| st.root.clone()) };
+    let pop = gtk::Popover::builder().has_arrow(false).position(gtk::PositionType::Bottom).build();
+    pop.set_parent(anchor);
+    pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    pop.connect_closed(|p| {
+        let p = p.clone();
+        glib::idle_add_local_once(move || p.unparent());
+    });
+    let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    menu.add_css_class("liitu-file-menu");
+    let item = |label: &str| {
+        let b = gtk::Button::builder().label(label).css_classes(["flat"]).build();
+        if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+            l.set_xalign(0.0);
+        }
+        menu.append(&b);
+        b
+    };
+    // Nimikenttä samaan ponnahdusikkunaan (uusi / nimeä uudelleen)
+    let ask = {
+        let (pop, st) = (pop.downgrade(), Rc::downgrade(st));
+        move |title: String, initial: String, select_stem: bool, done: Rc<dyn Fn(&Rc<State>, &str) -> Result<(), String>>| {
+            let (Some(pop), Some(_)) = (pop.upgrade(), st.upgrade()) else { return };
+            let entry = gtk::Entry::builder().text(&initial).width_chars(32).build();
+            let err = gtk::Label::builder().xalign(0.0).css_classes(["liitu-error"]).visible(false).build();
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            b.add_css_class("liitu-file-menu");
+            b.append(&gtk::Label::builder().label(&title).xalign(0.0).css_classes(["liitu-tree-title"]).build());
+            b.append(&entry);
+            b.append(&err);
+            pop.set_child(Some(&b));
+            entry.grab_focus();
+            // Nimetessä valitaan nimi ilman päätettä
+            let stem = if select_stem { initial.rfind('.').filter(|&i| i > 0).unwrap_or(initial.len()) } else { initial.len() };
+            entry.select_region(0, initial[..stem].chars().count() as i32);
+            let (p2, st2) = (pop.downgrade(), st.clone());
+            entry.connect_activate(move |e| {
+                let Some(st) = st2.upgrade() else { return };
+                match done(&st, &e.text()) {
+                    Ok(()) => {
+                        if let Some(p) = p2.upgrade() {
+                            p.popdown();
+                        }
+                    }
+                    Err(m) => {
+                        err.set_text(&m);
+                        err.set_visible(true);
+                    }
+                }
+            });
+        }
+    };
+    let ask = Rc::new(ask);
+    let new_file = item(crate::trs!("Uusi tiedosto…", "New file…"));
+    let (a, d) = (ask.clone(), dir.clone());
+    new_file.connect_clicked(move |_| {
+        let d = d.clone();
+        a(crate::tr!("Uusi tiedosto kansioon {}", "New file in {}", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), String::new(), false, Rc::new(move |st, name| {
+            let p = create_entry(&d, name, false)?;
+            (st.on_open)(p);
+            Ok(())
+        }));
+    });
+    let new_dir = item(crate::trs!("Uusi kansio…", "New folder…"));
+    let (a, d) = (ask.clone(), dir.clone());
+    new_dir.connect_clicked(move |_| {
+        let d = d.clone();
+        a(crate::tr!("Uusi kansio kansioon {}", "New folder in {}", d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), String::new(), false, Rc::new(move |_, name| {
+            create_entry(&d, name, true).map(|_| ())
+        }));
+    });
+    if !is_root {
+        let rename = item(crate::trs!("Nimeä uudelleen…", "Rename…"));
+        let (a, p) = (ask.clone(), path.to_path_buf());
+        rename.connect_clicked(move |_| {
+            let p = p.clone();
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            a(crate::tr!("Nimeä uudelleen", "Rename"), name, true, Rc::new(move |st, name| {
+                let new = rename_entry(&p, name)?;
+                let cb = st.on_renamed.borrow().clone();
+                if let Some(cb) = cb {
+                    cb(p.clone(), new);
+                }
+                Ok(())
+            }));
+        });
+        let trash = item(crate::trs!("Siirrä roskakoriin", "Move to trash"));
+        let (p, pw) = (path.to_path_buf(), pop.downgrade());
+        trash.connect_clicked(move |b| {
+            if let Some(pop) = pw.upgrade() {
+                pop.popdown();
+            }
+            if let Err(e) = gio::File::for_path(&p).trash(gio::Cancellable::NONE) {
+                // Roskakoria ei ole (esim. kontti tai eri levy): ei poisteta pysyvästi kysymättä
+                let d = gtk::AlertDialog::builder()
+                    .message(crate::tr!("Roskakoriin siirto epäonnistui", "Could not move to trash"))
+                    .detail(e.to_string())
+                    .build();
+                d.show(b.root().and_downcast_ref::<gtk::Window>());
+            }
+        });
+    }
+    let copy = item(crate::trs!("Kopioi polku", "Copy path"));
+    let (p, pw) = (path.to_path_buf(), pop.downgrade());
+    copy.connect_clicked(move |b| {
+        b.clipboard().set_text(&p.to_string_lossy());
+        if let Some(pop) = pw.upgrade() {
+            pop.popdown();
+        }
+    });
+    pop.set_child(Some(&menu));
+    pop.popup();
 }
 
 impl Sidebar {
+    /// Demoskriptille: tiedostovalikko puun riville.
+    pub fn file_menu(&self, pos: u32) {
+        let Some(sel) = self.list.model().and_downcast::<gtk::SingleSelection>() else { return };
+        let Some(path) = sel.item(pos).and_downcast::<gtk::TreeListRow>().as_ref().and_then(row_path) else { return };
+        show_file_menu(&self.state, self.list.upcast_ref(), &path, 60.0, 14.0 + pos as f64 * 30.0);
+    }
+
+    /// Avoin välilehti seuraa uudelleennimeämistä.
+    pub fn set_on_renamed(&self, f: impl Fn(PathBuf, PathBuf) + 'static) {
+        *self.state.on_renamed.borrow_mut() = Some(Rc::new(f));
+    }
+
     /// Demoskriptille: valitse puun rivi (kuten nuolinäppäimellä).
     pub fn select(&self, pos: u32) {
         if let Some(sel) = self.list.model().and_downcast::<gtk::SingleSelection>() {
@@ -212,6 +393,56 @@ impl Sidebar {
             row.grab_focus();
             self.state.changes_list.select_row(Some(&row));
         }
+    }
+
+    /// Näyttää tiedoston puussa: avaa yläkansiot ja valitsee rivin (ei avaa mitään).
+    /// Kansioiden sisältö latautuu taustalla, joten edetään taso kerrallaan.
+    pub fn reveal(&self, path: &Path) {
+        let Ok(rel) = path.strip_prefix(&self.state.root) else { return };
+        let Some(sel) = self.list.model().and_downcast::<gtk::SingleSelection>() else { return };
+        if sel.selected_item().and_downcast::<gtk::TreeListRow>().and_then(|r| row_path(&r)).as_deref() == Some(path) {
+            return;
+        }
+        let mut targets = Vec::new();
+        let mut acc = self.state.root.clone();
+        for c in rel.components() {
+            acc.push(c);
+            targets.push(acc.clone());
+        }
+        let generation = self.reveal_gen.get() + 1;
+        self.reveal_gen.set(generation);
+        let (gen_cell, quiet, list) = (self.reveal_gen.clone(), self.quiet.clone(), self.list.downgrade());
+        glib::spawn_future_local(async move {
+            let mut from = 0u32;
+            for (i, target) in targets.iter().enumerate() {
+                let mut found = None;
+                // Odotetaan enintään ~2 s, että kansion sisältö latautuu
+                for _ in 0..40 {
+                    if gen_cell.get() != generation {
+                        return; // uudempi pyyntö
+                    }
+                    found = (from..sel.n_items())
+                        .find(|&p| sel.item(p).and_downcast::<gtk::TreeListRow>().and_then(|r| row_path(&r)).as_ref() == Some(target));
+                    if found.is_some() {
+                        break;
+                    }
+                    glib::timeout_future(std::time::Duration::from_millis(50)).await;
+                }
+                let Some(pos) = found else { return };
+                let Some(row) = sel.item(pos).and_downcast::<gtk::TreeListRow>() else { return };
+                if i + 1 < targets.len() {
+                    row.set_expanded(true);
+                    from = pos + 1;
+                } else {
+                    quiet.set(true);
+                    sel.set_selected(pos);
+                    quiet.set(false);
+                    if let Some(l) = list.upgrade() {
+                        l.scroll_to(pos, gtk::ListScrollFlags::NONE, None);
+                    }
+                }
+            }
+        });
     }
 
     /// Fokus tiedostopuuhun (Ctrl+Shift+E).
@@ -278,6 +509,8 @@ pub fn build(
         on_diff,
         refreshing: std::cell::Cell::new(false),
         shown_changes: RefCell::new(Vec::new()),
+        on_open: on_open.clone(),
+        on_renamed: RefCell::new(None),
         restoring: std::cell::Cell::new(false),
     });
     // Valinta (klikkaus tai nuolet) → esikatselu, fokus jää listaan; Enter/tuplaklikkaus → pysyvä
@@ -319,7 +552,8 @@ pub fn build(
     selection.set_autoselect(false);
 
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
+    let st_menu = Rc::downgrade(&state);
+    factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
         let name = gtk::Label::builder()
             .xalign(0.0)
@@ -347,8 +581,20 @@ pub fn build(
             }
         });
         row.add_controller(click);
+        // Oikea klikkaus: tiedostotoiminnot
+        let menu = gtk::GestureClick::builder().button(3).build();
+        let (e, st) = (expander.downgrade(), st_menu.clone());
+        menu.connect_pressed(move |g, _, x, y| {
+            let (Some(e), Some(st)) = (e.upgrade(), st.upgrade()) else { return };
+            let Some(path) = e.list_row().as_ref().and_then(row_path) else { return };
+            let Some(w) = g.widget() else { return };
+            show_file_menu(&st, &w, &path, x, y);
+        });
+        row.add_controller(menu);
         item.set_child(Some(&expander));
     });
+    // Tyhjän alueen oikea klikkaus: uusi tiedosto/kansio juureen
+    let st_root = Rc::downgrade(&state);
     let st = Rc::downgrade(&state);
     factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
@@ -379,7 +625,12 @@ pub fn build(
         }
         info_file(&info).and_then(|f| f.path())
     };
+    let quiet = Rc::new(std::cell::Cell::new(false));
+    let q = quiet.clone();
     selection.connect_selected_item_notify(move |sel| {
+        if q.get() {
+            return;
+        }
         if let Some(path) = sel.selected_item().and_downcast::<gtk::TreeListRow>().as_ref().and_then(file_of) {
             on_preview(path);
         }
@@ -416,6 +667,19 @@ pub fn build(
         glib::Propagation::Stop
     });
     list.add_controller(keys);
+    let menu = gtk::GestureClick::builder().button(3).build();
+    menu.connect_pressed(move |g, _, x, y| {
+        // Rivin oma valikko hoitaa rivien klikkaukset; tämä vain tyhjälle alueelle
+        let Some(w) = g.widget() else { return };
+        if w.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|p| p.ancestor(gtk::TreeExpander::static_type()).is_some()) {
+            return;
+        }
+        if let Some(st) = st_root.upgrade() {
+            let root = st.root.clone();
+            show_file_menu(&st, &w, &root, x, y);
+        }
+    });
+    list.add_controller(menu);
 
     let title = gtk::Label::builder()
         .label(
@@ -438,7 +702,28 @@ pub fn build(
     vbox.append(&changes_section);
     vbox.append(&title);
     vbox.append(&scroller);
-    let sidebar = Sidebar { widget: vbox.upcast(), state, list };
+    let sidebar = Sidebar { widget: vbox.upcast(), state, list, quiet, reveal_gen: Rc::new(std::cell::Cell::new(0)) };
     sidebar.refresh();
     sidebar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_ops() {
+        let d = tempfile::tempdir().unwrap();
+        let f = create_entry(d.path(), " uusi.txt ", false).unwrap();
+        assert_eq!(f, d.path().join("uusi.txt"));
+        assert!(create_entry(d.path(), "uusi.txt", false).is_err());
+        assert!(create_entry(d.path(), "../ulos.txt", false).is_err());
+        assert!(create_entry(d.path(), "", false).is_err());
+        let k = create_entry(d.path(), "kansio", true).unwrap();
+        assert!(k.is_dir());
+        let r = rename_entry(&f, "nimetty.txt").unwrap();
+        assert!(r.is_file() && !f.exists());
+        assert!(rename_entry(&r, "kansio").is_err());
+        assert!(rename_entry(&r, "a/b").is_err());
+    }
 }

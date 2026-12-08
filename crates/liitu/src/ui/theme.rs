@@ -314,6 +314,18 @@ window.liitu .liitu-ref-tag {{ color: @constant; border-color: alpha(@constant, 
 window.liitu list.liitu-prs > row {{ padding: 4px 10px; }}
 window.liitu .liitu-pr-number {{ color: @accent; font-size: 0.9em; font-weight: bold; }}
 
+/* Tiedostopuun valikko */
+.liitu-file-menu {{ padding: 4px; min-width: 200px; }}
+.liitu-file-menu button {{ padding: 4px 10px; }}
+label.liitu-error {{ color: {git_deleted}; }}
+
+/* Kuvanäkymä */
+window.liitu .liitu-image-box {{ background: @bg; }}
+window.liitu picture.liitu-image {{ margin: 16px; }}
+
+/* Levyllä muuttunut -ilmoitus */
+window.liitu .liitu-disk-bar {{ background: alpha(@accent, 0.14); border-bottom: 1px solid alpha(@accent, 0.4); padding: 6px 12px; color: @fg; }}
+
 /* Pikahaku */
 popover .liitu-quickopen {{ padding: 4px; }}
 popover .liitu-quickopen entry {{ min-height: 34px; font-size: 1.05em; }}

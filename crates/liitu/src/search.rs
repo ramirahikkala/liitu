@@ -24,7 +24,25 @@ fn smart_case(query: &str) -> bool {
     !query.chars().any(char::is_uppercase)
 }
 
-fn command_for(base: &Path, query: &str) -> Command {
+fn command_for(base: &Path, query: &str, list: bool) -> Command {
+    let mut c = command_inner(base, query);
+    if list {
+        // -l: vain tiedostonimet (korvausta varten); toimii git grepille, rg:lle ja grepille
+        let args: Vec<std::ffi::OsString> = c.get_args().map(|a| a.to_owned()).collect();
+        let prog = c.get_program().to_owned();
+        let dir = c.get_current_dir().map(Path::to_path_buf);
+        let mut n = Command::new(prog);
+        if let Some(d) = dir {
+            n.current_dir(d);
+        }
+        let pos = args.iter().position(|a| a == "-e").unwrap_or(args.len());
+        n.args(&args[..pos]).arg("-l").args(&args[pos..]);
+        c = n;
+    }
+    c
+}
+
+fn command_inner(base: &Path, query: &str) -> Command {
     let icase = smart_case(query);
     if crate::git::repo_root_of_dir(base).is_some() {
         let mut c = Command::new("git");
@@ -80,7 +98,7 @@ pub fn search(base: &Path, query: &str) -> Result<(Vec<Match>, bool), String> {
     if query.is_empty() {
         return Ok((Vec::new(), false));
     }
-    let mut child = command_for(base, query)
+    let mut child = command_for(base, query, false)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -102,6 +120,60 @@ pub fn search(base: &Path, query: &str) -> Result<(Vec<Match>, bool), String> {
     let _ = child.kill();
     let _ = child.wait();
     Ok((results, truncated))
+}
+
+/// Kaikki tiedostot, joissa haku osuu (ei ylärajaa), täysinä polkuina.
+pub fn files_matching(base: &Path, query: &str) -> Result<Vec<PathBuf>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = command_for(base, query, true).stdin(Stdio::null()).stderr(Stdio::null()).output().map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| base.join(l.strip_prefix("./").unwrap_or(l)))
+        .collect())
+}
+
+/// Korvaa kaikki osumat tekstissä (kirjaimellinen, smart case kuten haussa).
+pub fn replace_in_text(text: &str, query: &str, replacement: &str) -> (String, usize) {
+    let ranges = if smart_case(query) {
+        // highlight_ranges hoitaa kirjainkoon; tavupituuksien muuttuessa ei korvata (kuten korostus)
+        highlight_ranges(text, query)
+    } else {
+        text.match_indices(query).map(|(i, m)| (i, i + m.len())).collect()
+    };
+    if ranges.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (s, e) in &ranges {
+        out.push_str(&text[last..*s]);
+        out.push_str(replacement);
+        last = *e;
+    }
+    out.push_str(&text[last..]);
+    (out, ranges.len())
+}
+
+/// Korvaa tiedostoissa; ohittaa `skip`-ehdon täyttävät (esim. tallentamattomat välilehdet).
+/// Palauttaa (osumat, tiedostot, ohitetut).
+pub fn replace_in_files(files: &[PathBuf], query: &str, replacement: &str, skip: &dyn Fn(&Path) -> bool) -> (usize, usize, Vec<PathBuf>) {
+    let (mut hits, mut changed, mut skipped) = (0, 0, Vec::new());
+    for f in files {
+        if skip(f) {
+            skipped.push(f.clone());
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        let (new, n) = replace_in_text(&text, query, replacement);
+        if n > 0 && std::fs::write(f, new).is_ok() {
+            hits += n;
+            changed += 1;
+        }
+    }
+    (hits, changed, skipped)
 }
 
 pub fn full_path(base: &Path, m: &Match) -> PathBuf {
@@ -149,6 +221,31 @@ mod tests {
     fn highlights_smart_case() {
         assert_eq!(highlight_ranges("Foo foo", "foo"), vec![(0, 3), (4, 7)]);
         assert_eq!(highlight_ranges("Foo foo", "Foo"), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn replaces_smart_case() {
+        assert_eq!(replace_in_text("Foo foo bar", "foo", "x"), ("x x bar".into(), 2));
+        assert_eq!(replace_in_text("Foo foo bar", "Foo", "x"), ("x foo bar".into(), 1));
+        assert_eq!(replace_in_text("abc", "z", "x"), ("abc".into(), 0));
+        assert_eq!(replace_in_text("ääkkönen ää", "ää", "aa"), ("aakkönen aa".into(), 2));
+    }
+
+    #[test]
+    fn replaces_in_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("a.txt"), "vanha ja vanha\n").unwrap();
+        std::fs::write(d.join("b.txt"), "vanha\n").unwrap();
+        std::fs::write(d.join("c.txt"), "muuta\n").unwrap();
+        let mut files = files_matching(d, "vanha").unwrap();
+        files.sort();
+        assert_eq!(files, vec![d.join("a.txt"), d.join("b.txt")]);
+        let skip_b = |p: &Path| p.ends_with("b.txt");
+        let (hits, changed, skipped) = replace_in_files(&files, "vanha", "uusi", &skip_b);
+        assert_eq!((hits, changed, skipped.len()), (2, 1, 1));
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "uusi ja uusi\n");
+        assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "vanha\n");
     }
 
     #[test]

@@ -4,8 +4,49 @@
 use gtk::pango;
 use gtk::prelude::*;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 const INDENT_LEVELS: usize = 8;
+/// Kuvat skaalataan enintään tämän levyisiksi (pikseleinä).
+const MAX_IMAGE_WIDTH: i32 = 640;
+
+thread_local! {
+    /// Kuvat välimuistissa: esikatselu piirretään uudelleen jokaisen muokkauksen jälkeen.
+    static IMAGES: RefCell<HashMap<(PathBuf, std::time::SystemTime), gtk::gdk::Texture>> = RefCell::new(HashMap::new());
+}
+
+/// Paikallinen kuva tekstuuriksi (skaalattuna). Verkko-osoitteita ei haeta.
+fn load_image(base: Option<&Path>, url: &str) -> Option<gtk::gdk::Texture> {
+    if url.contains("://") || url.starts_with("data:") {
+        return None;
+    }
+    let url = url.split(['#', '?']).next().unwrap_or(url);
+    let p = Path::new(url);
+    let path = if p.is_absolute() { p.to_path_buf() } else { base?.join(p) };
+    let mtime = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let key = (path.clone(), mtime);
+    if let Some(t) = IMAGES.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(t);
+    }
+    let (_, w, _) = gtk::gdk_pixbuf::Pixbuf::file_info(&path)?;
+    let pixbuf = if w > MAX_IMAGE_WIDTH {
+        gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, MAX_IMAGE_WIDTH, -1, true).ok()?
+    } else {
+        gtk::gdk_pixbuf::Pixbuf::from_file(&path).ok()?
+    };
+    #[allow(deprecated)]
+    let tex = gtk::gdk::Texture::for_pixbuf(&pixbuf);
+    IMAGES.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 64 {
+            c.clear();
+        }
+        c.insert(key, tex.clone());
+    });
+    Some(tex)
+}
 
 pub fn setup_tags(buf: &gtk::TextBuffer) {
     let table = buf.tag_table();
@@ -72,6 +113,8 @@ struct Renderer<'a> {
     tags: Vec<String>,
     lists: Vec<Option<u64>>,
     table: Option<Vec<Vec<String>>>,
+    /// Kuva näytettiin: sen vaihtoehtoinen teksti ohitetaan
+    in_image: bool,
 }
 
 impl Renderer<'_> {
@@ -141,11 +184,32 @@ impl Renderer<'_> {
     }
 }
 
-pub fn render(src: &str, buf: &gtk::TextBuffer) {
+/// Lähderivi → esikatselun merkkipaikka (vierityksen synkronointiin), nousevassa järjestyksessä.
+pub type LineMap = Vec<(u32, i32)>;
+
+/// Piirtää markdownin puskuriin. `base`: hakemisto, josta suhteelliset kuvapolut haetaan.
+pub fn render(src: &str, buf: &gtk::TextBuffer, base: Option<&Path>) -> LineMap {
     buf.set_text("");
-    let mut r = Renderer { buf, tags: Vec::new(), lists: Vec::new(), table: None };
+    let mut r = Renderer { buf, tags: Vec::new(), lists: Vec::new(), table: None, in_image: false };
+    let mut map: LineMap = Vec::new();
+    // Rivien alkukohdat tavuina: tapahtuman tavusijainti → rivinumero
+    let line_starts: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for ev in Parser::new_ext(src, opts) {
+    for (ev, range) in Parser::new_ext(src, opts).into_offset_iter() {
+        if let Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::Item | Tag::Table(_) | Tag::BlockQuote(_)) = &ev {
+            let line = line_starts.partition_point(|&s| s <= range.start) as u32; // 1-pohjainen
+            if map.last().is_none_or(|&(l, _)| l < line) {
+                map.push((line, -1)); // merkkipaikka täytetään, kun lohkon teksti alkaa
+            }
+        }
+        if let Some(last) = map.last_mut() {
+            if last.1 < 0 && matches!(ev, Event::Text(_) | Event::Code(_) | Event::Start(Tag::Image { .. })) {
+                last.1 = buf.end_iter().offset();
+            }
+        }
+        if r.in_image && matches!(ev, Event::Text(_) | Event::Code(_)) {
+            continue;
+        }
         match ev {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
@@ -190,7 +254,15 @@ pub fn render(src: &str, buf: &gtk::TextBuffer) {
                 Tag::Strong => r.tags.push("strong".into()),
                 Tag::Strikethrough => r.tags.push("strike".into()),
                 Tag::Link { .. } => r.tags.push("link".into()),
-                Tag::Image { .. } => r.insert(crate::trs!("[kuva: ", "[image: "), &["em"]),
+                Tag::Image { dest_url, .. } => match load_image(base, &dest_url) {
+                    Some(tex) => {
+                        r.ensure_newlines(1);
+                        let mut end = buf.end_iter();
+                        buf.insert_paintable(&mut end, &tex);
+                        r.in_image = true;
+                    }
+                    None => r.insert(crate::trs!("[kuva: ", "[image: "), &["em"]),
+                },
                 Tag::Table(_) => {
                     r.ensure_newlines(2);
                     r.table = Some(Vec::new());
@@ -228,6 +300,7 @@ pub fn render(src: &str, buf: &gtk::TextBuffer) {
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
                     r.tags.pop();
                 }
+                TagEnd::Image if r.in_image => r.in_image = false,
                 TagEnd::Image => r.insert("]", &["em"]),
                 TagEnd::Table => r.flush_table(),
                 _ => {}
@@ -269,5 +342,24 @@ pub fn render(src: &str, buf: &gtk::TextBuffer) {
     }
     if start.offset() < end.offset() {
         buf.delete(&mut start, &mut end);
+    }
+    let last = buf.end_iter().offset();
+    map.retain(|&(_, o)| o >= 0);
+    for e in &mut map {
+        e.1 = e.1.min(last);
+    }
+    map
+}
+
+/// Lähderiviä vastaava merkkipaikka esikatselussa (interpoloiden lohkojen välillä).
+pub fn offset_for_line(map: &LineMap, line: f64) -> Option<f64> {
+    let i = map.partition_point(|&(l, _)| (l as f64) <= line);
+    if i == 0 {
+        return map.first().map(|_| 0.0);
+    }
+    let (l0, o0) = map[i - 1];
+    match map.get(i) {
+        Some(&(l1, o1)) if l1 > l0 => Some(o0 as f64 + (o1 - o0) as f64 * (line - l0 as f64) / (l1 - l0) as f64),
+        _ => Some(o0 as f64),
     }
 }

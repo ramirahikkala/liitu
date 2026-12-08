@@ -4,6 +4,7 @@ mod demo;
 mod gitview;
 mod history;
 mod quickopen;
+mod session;
 mod tab;
 mod theme;
 mod tree;
@@ -35,7 +36,9 @@ pub struct App {
     pub gtk_app: gtk::Application,
     windows: RefCell<Vec<Rc<Win>>>,
     pub scheme: RefCell<Option<sourceview5::StyleScheme>>,
-    pub palette: &'static Palette,
+    palette: std::cell::Cell<&'static Palette>,
+    css: gtk::CssProvider,
+    font_size: std::cell::Cell<f64>,
     pub blame_mode: std::cell::Cell<BlameMode>,
     config: Config,
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
@@ -60,10 +63,60 @@ impl App {
         if self.windows.borrow().len() == 1 {
             self.on_first_window(&win);
         }
+        // Kansion edelliset välilehdet (ja tallentamattomat muutokset) takaisin
+        win.restore_session();
         win.window.present();
         // Ensimmäinen ikkuna pitää sovelluksen elossa; hold-varausta ei enää tarvita.
         self.hold.borrow_mut().take();
         win
+    }
+
+    pub fn palette(&self) -> &'static Palette {
+        self.palette.get()
+    }
+
+    fn base_font_size(&self) -> f64 {
+        self.config.font_size.unwrap_or(11.0).clamp(6.0, 48.0)
+    }
+
+    /// Ctrl+plus/miinus/0: tekstikoko kaikkiin ikkunoihin. `delta` 0 = takaisin asetuksen kokoon.
+    pub fn zoom(&self, delta: f64) -> f64 {
+        let size = if delta == 0.0 { self.base_font_size() } else { (self.font_size.get() + delta).clamp(6.0, 48.0) };
+        self.font_size.set(size);
+        self.apply_css();
+        size
+    }
+
+    fn apply_css(&self) {
+        let family = self.config.font_family.clone().unwrap_or_else(|| "monospace".into());
+        let family = format!("\"{}\", monospace", family.replace(['"', '\\', ';', '}'], ""));
+        self.css.load_from_string(&self.palette().css(self.font_size.get(), &family));
+    }
+
+    /// Vaihtaa teeman lennossa: CSS, GtkSourceView-värit ja välilehtien omat värit.
+    fn set_palette(&self, p: &'static Palette) {
+        if std::ptr::eq(self.palette(), p) {
+            return;
+        }
+        self.palette.set(p);
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_application_prefer_dark_theme(p.dark);
+        }
+        self.apply_css();
+        let scheme = sourceview5::StyleSchemeManager::default().scheme(p.id);
+        *self.scheme.borrow_mut() = scheme.clone();
+        for w in self.windows.borrow().iter() {
+            for t in w.tabs() {
+                t.set_palette(p, scheme.as_ref());
+            }
+        }
+    }
+
+    /// Vertailukohta vaihtui: kaikki muutosmerkit ja muutoslistat uudelleen.
+    pub fn refresh_all_git(&self) {
+        for w in self.windows.borrow().iter() {
+            w.refresh_all_tabs_git();
+        }
     }
 
     pub fn minimap_default(&self) -> bool {
@@ -388,7 +441,7 @@ pub(crate) fn screenshot(window: &gtk::ApplicationWindow, out: &Path) -> Result<
         snapshot.restore();
     }
     snapshot.restore();
-    let node = snapshot.to_node().ok_or("tyhjä ikkuna")?;
+    let node = snapshot.to_node().ok_or_else(|| format!("tyhjä ikkuna ({cw}x{ch}, näkyvä {})", window.is_visible()))?;
     let renderer = window.renderer().ok_or("ei rendereriä")?;
     // Rajataan kapeimman osan levyiseksi (otsikkopalkki voi olla sisältöä kapeampi)
     let width = window.titlebar().map(|t| t.width()).unwrap_or(child.width()).min(child.width()) as f32;
@@ -409,7 +462,69 @@ fn pick_palette(config: &Config) -> &'static Palette {
 }
 
 /// Teema: GTK:n tumma/vaalea pohja, oma CSS ja GtkSourceView-värimaailma samasta paletista.
-fn apply_theme(config: &Config, palette: &Palette) -> Option<sourceview5::StyleScheme> {
+/// theme = "auto": seurataan työpöydän tummaa/vaaleaa tilaa (XDG-portaali, myös muutokset lennossa).
+fn follow_desktop_theme(app: &Rc<App>) {
+    let weak = Rc::downgrade(app);
+    gio::DBusProxy::for_bus(
+        gio::BusType::Session,
+        gio::DBusProxyFlags::DO_NOT_AUTO_START_AT_CONSTRUCTION,
+        None,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+        gio::Cancellable::NONE,
+        move |res| {
+            let Ok(proxy) = res else { return };
+            let apply = {
+                let weak = weak.clone();
+                move |v: &glib::Variant| {
+                    // 1 = tumma, 2 = vaalea, 0 = ei valintaa (pidetään nykyinen)
+                    let v = v.as_variant().unwrap_or_else(|| v.clone());
+                    let v = v.as_variant().unwrap_or(v);
+                    let Some(app) = weak.upgrade() else { return };
+                    match v.get::<u32>() {
+                        Some(1) => app.set_palette(&theme::LIITUTAULU),
+                        Some(2) => app.set_palette(&theme::PAPERI),
+                        _ => {}
+                    }
+                }
+            };
+            let a = apply.clone();
+            proxy.call(
+                "ReadOne",
+                Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
+                gio::DBusCallFlags::NONE,
+                2000,
+                gio::Cancellable::NONE,
+                move |r| {
+                    if let Ok(v) = r {
+                        if let Some(inner) = v.try_child_value(0) {
+                            a(&inner);
+                        }
+                    }
+                },
+            );
+            proxy.connect_local("g-signal", false, move |args| {
+                let name = args.get(2).and_then(|v| v.get::<String>().ok());
+                let params = args.get(3).and_then(|v| v.get::<glib::Variant>().ok());
+                if let (Some(name), Some(p)) = (name, params) {
+                    let ns = p.try_child_value(0).and_then(|v| v.get::<String>());
+                    let key = p.try_child_value(1).and_then(|v| v.get::<String>());
+                    if name == "SettingChanged" && ns.as_deref() == Some("org.freedesktop.appearance") && key.as_deref() == Some("color-scheme") {
+                        if let Some(v) = p.try_child_value(2) {
+                            apply(&v);
+                        }
+                    }
+                }
+                None
+            });
+            // Proxy elää signaalin ajan
+            std::mem::forget(proxy);
+        },
+    );
+}
+
+fn apply_theme(config: &Config, palette: &Palette, provider: &gtk::CssProvider) -> Option<sourceview5::StyleScheme> {
     if let Some(settings) = gtk::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(palette.dark);
         // Ilman D-Busia (esim. kontissa) GTK ei saa työpöydän nappiasetusta ja näyttää
@@ -418,15 +533,11 @@ fn apply_theme(config: &Config, palette: &Palette) -> Option<sourceview5::StyleS
             settings.set_gtk_decoration_layout(Some("menu:minimize,maximize,close"));
         }
     }
-    let size = config.font_size.unwrap_or(11.0).clamp(6.0, 48.0);
-    let family = config.font_family.clone().unwrap_or_else(|| "monospace".into());
-    let family = format!("\"{}\", monospace", family.replace(['"', '\\', ';', '}'], ""));
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(&palette.css(size, &family));
+    let _ = config;
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
-            &provider,
+            provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
@@ -512,17 +623,24 @@ pub fn run_server(started: Instant) -> ExitCode {
         gtk::Window::set_default_icon_name("io.github.liitu");
         let palette = pick_palette(&config);
         let blame_mode = BlameMode::parse(config.blame.as_deref().unwrap_or("line"));
+        let font_size = config.font_size.unwrap_or(11.0).clamp(6.0, 48.0);
         let app = Rc::new(App {
             gtk_app: gapp.clone(),
             windows: RefCell::new(Vec::new()),
             scheme: RefCell::new(None),
-            palette,
+            palette: std::cell::Cell::new(palette),
+            css: gtk::CssProvider::new(),
+            font_size: std::cell::Cell::new(font_size),
             blame_mode: std::cell::Cell::new(blame_mode),
             config,
             hold: RefCell::new(Some(gapp.hold())),
             started,
         });
-        *app.scheme.borrow_mut() = apply_theme(&app.config, app.palette);
+        *app.scheme.borrow_mut() = apply_theme(&app.config, app.palette(), &app.css);
+        app.apply_css();
+        if app.config.theme.as_deref() == Some("auto") {
+            follow_desktop_theme(&app);
+        }
 
         let accels: &[(&str, &[&str])] = &[
             ("win.new-tab", &["<Control>n"]),
@@ -537,6 +655,12 @@ pub fn run_server(started: Instant) -> ExitCode {
             ("win.save-as", &["<Control><Shift>s"]),
             ("win.close-tab", &["<Control>w"]),
             ("win.find", &["<Control>f"]),
+            ("win.zoom-in", &["<Control>plus", "<Control>equal", "<Control>KP_Add"]),
+            ("win.zoom-out", &["<Control>minus", "<Control>KP_Subtract"]),
+            ("win.zoom-reset", &["<Control>0", "<Control>KP_0"]),
+            ("win.toggle-wrap", &["<Alt>z"]),
+            ("win.replace", &["<Control>h"]),
+            ("win.replace-in-project", &["<Control><Shift>h"]),
             ("win.preview", &["<Control><Shift>v"]),
             ("win.toggle-sidebar", &["<Control>b"]),
             ("win.clear-highlights", &["<Control><Shift>Escape"]),

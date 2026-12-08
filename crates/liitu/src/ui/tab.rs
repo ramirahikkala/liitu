@@ -40,6 +40,7 @@ pub struct Preview {
     scroller: gtk::ScrolledWindow,
     changed_handler: glib::SignalHandlerId,
     timer: Rc<RefCell<Option<glib::SourceId>>>,
+    scroll_handler: Option<(gtk::Adjustment, glib::SignalHandlerId)>,
 }
 
 pub struct Tab {
@@ -62,7 +63,7 @@ pub struct Tab {
     map_box: gtk::Box,
     diff: DiffRenderer,
     hunks: RefCell<Vec<git::Hunk>>,
-    palette: &'static Palette,
+    palette: Cell<&'static Palette>,
     /// Diff-välilehti: näytettävä nimi ja tiedosto, jonka muutoksia se näyttää.
     pub diff_of: RefCell<Option<PathBuf>>,
     /// Kiinteä otsikko (esim. commit-näkymä)
@@ -78,6 +79,32 @@ pub struct Tab {
     git: RefCell<GitState>,
     diff_timer: RefCell<Option<glib::SourceId>>,
     blame_timer: RefCell<Option<glib::SourceId>>,
+    /// Levyn tiedoston tila (muutosaika, koko) viimeksi luettaessa/tallennettaessa
+    disk_stamp: Cell<Option<(std::time::SystemTime, u64)>>,
+    monitor: RefCell<Option<gio::FileMonitor>>,
+    disk_timer: RefCell<Option<glib::SourceId>>,
+    disk_bar: gtk::Revealer,
+    disk_label: gtk::Label,
+    disk_reload: gtk::Button,
+    /// Varmuuskopion tunniste (tallentamattomat muutokset talteen kaatumisen varalta)
+    backup_id: RefCell<Option<String>>,
+    backup_timer: RefCell<Option<glib::SourceId>>,
+    /// Kuvanäkymä (kuvatiedosto): tekstieditorin tilalla
+    image: RefCell<Option<gtk::Picture>>,
+    /// Blame-tekstin klikkaus: (repo, commit, otsikko)
+    pub on_blame_click: RefCell<Option<Box<dyn Fn(PathBuf, String, String)>>>,
+}
+
+/// Kuvatiedostot avataan kuvana eikä tekstinä.
+pub fn is_image_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff"))
+}
+
+fn disk_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 pub fn guess_language(path: Option<&Path>, text: &str) -> Option<sourceview5::Language> {
@@ -139,6 +166,14 @@ impl Tab {
         view.set_monospace(true);
         view.set_left_margin(8);
         view.set_bottom_margin(200);
+        // Proosa rivitetään oletuksena, koodi ei (Alt+Z vaihtaa)
+        let prose = match buffer.language().map(|l| l.id().to_string()) {
+            None => path.as_ref().is_some_and(|p| p.extension().is_none_or(|e| e == "txt")),
+            Some(id) => matches!(id.as_str(), "markdown" | "rst" | "asciidoc" | "latex"),
+        };
+        if prose {
+            view.set_wrap_mode(gtk::WrapMode::WordChar);
+        }
         view.add_css_class("liitu-editor");
 
         // Muutospalkit rivinumeroiden ja tekstin väliin
@@ -190,7 +225,24 @@ impl Tab {
             .transition_duration(120)
             .build();
 
+        // Ilmoitus: tiedostoa muutettiin levyllä, kun siinä on omia tallentamattomia muutoksia
+        let disk_label = gtk::Label::builder().xalign(0.0).hexpand(true).wrap(true).build();
+        let disk_reload = gtk::Button::with_label(crate::trs!("Lataa levyltä", "Reload from disk"));
+        let disk_keep = gtk::Button::with_label(crate::trs!("Pidä omat muutokset", "Keep my changes"));
+        disk_keep.add_css_class("flat");
+        let disk_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        disk_box.add_css_class("liitu-disk-bar");
+        disk_box.append(&disk_label);
+        disk_box.append(&disk_reload);
+        disk_box.append(&disk_keep);
+        let disk_bar = gtk::Revealer::builder()
+            .child(&disk_box)
+            .transition_type(gtk::RevealerTransitionType::SlideDown)
+            .transition_duration(120)
+            .build();
+
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&disk_bar);
         root.append(&paned);
         root.append(&note_revealer);
 
@@ -224,7 +276,7 @@ impl Tab {
             map_box,
             diff,
             hunks: RefCell::new(Vec::new()),
-            palette: opts.palette,
+            palette: Cell::new(opts.palette),
             diff_of: RefCell::new(None),
             fixed_title: RefCell::new(None),
             transient: Cell::new(false),
@@ -236,6 +288,73 @@ impl Tab {
             git: RefCell::new(GitState::default()),
             diff_timer: RefCell::new(None),
             blame_timer: RefCell::new(None),
+            disk_stamp: Cell::new(None),
+            monitor: RefCell::new(None),
+            disk_timer: RefCell::new(None),
+            disk_bar,
+            disk_label,
+            disk_reload: disk_reload.clone(),
+            backup_id: RefCell::new(None),
+            backup_timer: RefCell::new(None),
+            image: RefCell::new(None),
+            on_blame_click: RefCell::new(None),
+        });
+        // Blame-teksti on linkki: klikkaus avaa commitin, osoitin vaihtuu sen päällä
+        let click = gtk::GestureClick::new();
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&tab);
+        click.connect_pressed(move |g, n, x, y| {
+            let Some(t) = weak.upgrade() else { return };
+            if n != 1 {
+                return;
+            }
+            let Some(c) = t.view.blame_hit(x, y) else { return };
+            let Some(repo) = t.git.borrow().root.clone() else { return };
+            g.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(f) = &*t.on_blame_click.borrow() {
+                f(repo, c.hash.clone(), c.summary.clone());
+            }
+        });
+        tab.view.add_controller(click);
+        let motion = gtk::EventControllerMotion::new();
+        let weak = Rc::downgrade(&tab);
+        motion.connect_motion(move |_, x, y| {
+            let Some(t) = weak.upgrade() else { return };
+            let name = if t.view.blame_hit(x, y).is_some() { "pointer" } else { "text" };
+            if t.view.cursor().and_then(|c| c.name()).as_deref() != Some(name) {
+                t.view.set_cursor_from_name(Some(name));
+            }
+        });
+        tab.view.add_controller(motion);
+        // Tallentamattomat muutokset varmuuskopioon pienellä viiveellä; tallennus poistaa kopion
+        let weak = Rc::downgrade(&tab);
+        tab.buffer.connect_changed(move |_| {
+            if let Some(t) = weak.upgrade() {
+                t.schedule_backup();
+            }
+        });
+        let weak = Rc::downgrade(&tab);
+        tab.buffer.connect_modified_changed(move |b| {
+            if let Some(t) = weak.upgrade() {
+                if !b.is_modified() {
+                    t.drop_backup();
+                }
+            }
+        });
+        let weak = Rc::downgrade(&tab);
+        disk_reload.connect_clicked(move |_| {
+            if let Some(t) = weak.upgrade() {
+                t.reload_from_disk();
+            }
+        });
+        let weak = Rc::downgrade(&tab);
+        disk_keep.connect_clicked(move |_| {
+            if let Some(t) = weak.upgrade() {
+                // Hyväksytään levyn nykytila: seuraava tallennus kirjoittaa omat muutokset
+                let p = t.path.borrow().clone();
+                t.disk_stamp.set(p.as_deref().and_then(disk_stamp));
+                t.disk_bar.set_reveal_child(false);
+            }
         });
 
         // Klikkaus muutospalkkiin: näytä, mitä riveillä oli ennen
@@ -307,7 +426,219 @@ impl Tab {
         tab.view.add_controller(keys);
         tab.update_label();
         tab.git_refresh();
+        tab.watch();
         tab
+    }
+
+    /// Teeman vaihto lennossa (työpöydän tumma/vaalea tila).
+    pub fn set_palette(&self, p: &'static Palette, scheme: Option<&sourceview5::StyleScheme>) {
+        self.palette.set(p);
+        if let Some(s) = scheme {
+            self.buffer.set_style_scheme(Some(s));
+        }
+        self.view.set_blame_color(rgba(p.faint));
+        self.diff.set_colors([rgba(p.git_added), rgba(p.git_modified), rgba(p.git_deleted)]);
+        let mut hl = rgba(p.accent);
+        hl.set_alpha(if p.dark { 0.16 } else { 0.22 });
+        let attrs = sourceview5::MarkAttributes::new();
+        attrs.set_background(&hl);
+        self.view.set_mark_attributes(HL_CATEGORY, &attrs, 10);
+    }
+
+    /// Rivitys päälle/pois (Alt+Z).
+    pub fn toggle_wrap(&self) -> bool {
+        let on = self.view.wrap_mode() == gtk::WrapMode::None;
+        self.view.set_wrap_mode(if on { gtk::WrapMode::WordChar } else { gtk::WrapMode::None });
+        on
+    }
+
+    /// Onko tämä tavallinen tiedosto- tai nimetön välilehti (ei diff-, commit- tai kuvanäkymä).
+    pub fn is_document(&self) -> bool {
+        self.diff_of.borrow().is_none() && self.fixed_title.borrow().is_none() && self.image.borrow().is_none()
+    }
+
+    pub fn is_image(&self) -> bool {
+        self.image.borrow().is_some()
+    }
+
+    /// Näyttää kuvatiedoston editorin tilalla (sovitettuna, ei suurenneta yli luonnollisen koon).
+    pub fn make_image_view(&self, path: &Path) {
+        let picture = gtk::Picture::for_filename(path);
+        picture.set_content_fit(gtk::ContentFit::ScaleDown);
+        picture.set_can_shrink(true);
+        picture.add_css_class("liitu-image");
+        let sc = gtk::ScrolledWindow::builder().child(&picture).hexpand(true).vexpand(true).build();
+        sc.add_css_class("liitu-image-box");
+        self.paned.set_start_child(Some(&sc));
+        self.view.set_editable(false);
+        *self.image.borrow_mut() = Some(picture);
+        self.update_label();
+    }
+
+    /// Kuvan koko tilariville.
+    pub fn image_info(&self) -> Option<String> {
+        let path = self.path.borrow().clone()?;
+        self.image.borrow().as_ref()?;
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let kb = if size >= 1_048_576 { format!("{:.1} MB", size as f64 / 1_048_576.0) } else { format!("{} kB", size.div_ceil(1024)) };
+        match gtk::gdk_pixbuf::Pixbuf::file_info(&path) {
+            Some((_, w, h)) => Some(format!("{w} × {h} px · {kb}")),
+            None => Some(kb),
+        }
+    }
+
+    /// Varmuuskopion tunniste: tiedostolle polusta, nimettömälle uusi.
+    pub fn backup_id(&self) -> String {
+        if let Some(p) = &*self.path.borrow() {
+            return super::session::backup_id_for_path(p);
+        }
+        self.backup_id
+            .borrow_mut()
+            .get_or_insert_with(|| super::session::backup_id_untitled(self.untitled_no.get()))
+            .clone()
+    }
+
+    /// Palautettu nimetön välilehti jatkaa samalla varmuuskopiolla.
+    pub fn set_backup_id(&self, id: String) {
+        *self.backup_id.borrow_mut() = Some(id);
+    }
+
+    fn schedule_backup(self: &Rc<Self>) {
+        if !super::session::enabled() || !self.is_document() {
+            return;
+        }
+        if let Some(id) = self.backup_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+            if let Some(t) = weak.upgrade() {
+                *t.backup_timer.borrow_mut() = None;
+                t.write_backup_now();
+            }
+        });
+        *self.backup_timer.borrow_mut() = Some(id);
+    }
+
+    /// Kirjoittaa varmuuskopion heti, jos välilehdellä on tallentamattomia muutoksia.
+    pub fn write_backup_now(&self) {
+        if !super::session::enabled() || !self.is_document() {
+            return;
+        }
+        if self.buffer.is_modified() {
+            super::session::write_backup(&self.backup_id(), &self.text());
+        } else {
+            self.drop_backup();
+        }
+    }
+
+    pub fn drop_backup(&self) {
+        if let Some(id) = self.backup_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if super::session::enabled() && self.is_document() {
+            super::session::remove_backup(&self.backup_id());
+        }
+    }
+
+    /// Korvaa sisällön varmuuskopiolla (kaatumisen jälkeen); välilehti näkyy muokattuna.
+    pub fn apply_backup(&self, text: &str) {
+        if text == self.text() {
+            return;
+        }
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text(text);
+        self.buffer.end_irreversible_action();
+        self.buffer.set_modified(true);
+        self.update_label();
+    }
+
+    /// Seuraa tiedostoa levyllä: ulkoinen muutos (AI-agentti, git checkout, toinen editori)
+    /// ladataan automaattisesti, jos omia muutoksia ei ole; muuten kysytään.
+    pub fn watch(self: &Rc<Self>) {
+        *self.monitor.borrow_mut() = None;
+        let Some(path) = self.path.borrow().clone() else { return };
+        self.disk_stamp.set(disk_stamp(&path));
+        let Ok(monitor) = gio::File::for_path(&path).monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        monitor.connect_changed(move |_, _, _, _| {
+            let Some(t) = weak.upgrade() else { return };
+            // Kirjoitus tulee usein useana tapahtumana: odotetaan hetki
+            if let Some(id) = t.disk_timer.borrow_mut().take() {
+                id.remove();
+            }
+            let weak = Rc::downgrade(&t);
+            let id = glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+                if let Some(t) = weak.upgrade() {
+                    *t.disk_timer.borrow_mut() = None;
+                    t.check_disk();
+                }
+            });
+            *t.disk_timer.borrow_mut() = Some(id);
+        });
+        *self.monitor.borrow_mut() = Some(monitor);
+    }
+
+    fn check_disk(self: &Rc<Self>) {
+        let Some(path) = self.path.borrow().clone() else { return };
+        if let Some(p) = &*self.image.borrow() {
+            p.set_filename(Some(&path));
+            self.disk_stamp.set(disk_stamp(&path));
+            return;
+        }
+        let now = disk_stamp(&path);
+        if now == self.disk_stamp.get() {
+            return; // oma tallennus tai ei todellista muutosta
+        }
+        match now {
+            None => {
+                self.disk_label.set_text(&crate::tr!(
+                    "Tiedosto poistettiin levyltä. Tallenna luodaksesi sen uudelleen.",
+                    "The file was deleted on disk. Save to create it again."
+                ));
+                self.disk_reload.set_visible(false);
+                self.disk_bar.set_reveal_child(true);
+            }
+            Some(_) if !self.buffer.is_modified() => self.reload_from_disk(),
+            Some(_) => {
+                self.disk_label.set_text(&crate::tr!(
+                    "Tiedostoa muutettiin levyllä, ja sinulla on tallentamattomia muutoksia.",
+                    "The file changed on disk and you have unsaved changes."
+                ));
+                self.disk_reload.set_visible(true);
+                self.disk_bar.set_reveal_child(true);
+            }
+        }
+    }
+
+    /// Lataa tiedoston levyltä; kursori ja vieritys pysyvät paikallaan.
+    pub fn reload_from_disk(self: &Rc<Self>) {
+        let Some(path) = self.path.borrow().clone() else { return };
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        let Ok(text) = String::from_utf8(bytes) else { return };
+        let stamp = disk_stamp(&path);
+        let cur = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let (line, col) = (cur.line(), cur.line_offset());
+        let vadj = self.view.vadjustment();
+        let scroll = vadj.as_ref().map(|a| a.value());
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text(&text);
+        self.buffer.end_irreversible_action();
+        self.buffer.set_modified(false);
+        if let Some(mut it) = self.buffer.iter_at_line(line.min(self.buffer.line_count() - 1)) {
+            let max = it.chars_in_line().max(1) - 1;
+            it.set_line_offset(col.min(max));
+            self.buffer.place_cursor(&it);
+        }
+        if let (Some(a), Some(v)) = (vadj, scroll) {
+            // Uusi sisältö mitoitetaan vasta piirrossa: palautetaan vieritys seuraavalla kierroksella
+            glib::idle_add_local_once(move || a.set_value(v));
+        }
+        self.disk_stamp.set(stamp);
+        self.disk_bar.set_reveal_child(false);
+        self.git_refresh();
     }
 
     /// Muuttaa välilehden vain luku -tilaiseksi diff-näkymäksi.
@@ -367,6 +698,9 @@ impl Tab {
     /// ikkunan saadessa fokuksen – käyttäjä on voinut commitoida terminaalissa).
     pub fn git_refresh(self: &Rc<Self>) {
         let Some(path) = self.path.borrow().clone() else { return };
+        if self.is_image() {
+            return;
+        }
         let Some(root) = git::repo_root(&path) else {
             *self.git.borrow_mut() = GitState::default();
             self.diff.set_status(Vec::new());
@@ -447,7 +781,7 @@ impl Tab {
             old.popdown();
         }
         self.cancel_popover_close();
-        let p = self.palette;
+        let p = self.palette.get();
         let esc = |s: &str| glib::markup_escape_text(s).to_string();
         let mut markup = String::new();
         let range = match h.new_len {
@@ -974,9 +1308,22 @@ impl Tab {
                 ));
             }
         }
+        // Ei kirjoiteta toisen tekemän muutoksen päälle huomaamatta
+        let now = disk_stamp(&path);
+        if self.disk_stamp.get().is_some() && now.is_some() && now != self.disk_stamp.get() {
+            self.disk_label.set_text(&crate::tr!(
+                "Tiedostoa muutettiin levyllä tallennuksen jälkeen. Valitse, kumpi versio pidetään.",
+                "The file changed on disk since it was opened. Choose which version to keep."
+            ));
+            self.disk_reload.set_visible(true);
+            self.disk_bar.set_reveal_child(true);
+            return Err(crate::tr!("Tiedostoa muutettiin levyllä – tallennusta ei tehty", "The file changed on disk – not saved"));
+        }
         let (s, e) = self.buffer.bounds();
         let text = self.buffer.text(&s, &e, true);
         std::fs::write(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.disk_stamp.set(disk_stamp(&path));
+        self.disk_bar.set_reveal_child(false);
         self.buffer.set_modified(false);
         Ok(())
     }
@@ -990,12 +1337,15 @@ impl Tab {
         }
         *self.path.borrow_mut() = Some(path);
         *self.guard.borrow_mut() = None;
+        // Uusi kohde: vanhan tiedoston levytila ei saa estää tallennusta
+        self.disk_stamp.set(None);
         self.update_label();
     }
 
     /// Kun tiedosto tallennettiin uuteen paikkaan, git-tila haetaan uudelleen.
     pub fn after_path_change(self: &Rc<Self>) {
         self.git_refresh();
+        self.watch();
     }
 
     fn language_id(&self) -> Option<String> {
@@ -1034,6 +1384,9 @@ impl Tab {
     pub fn toggle_markdown_preview(&self) {
         if let Some(p) = self.preview.borrow_mut().take() {
             self.buffer.disconnect(p.changed_handler);
+            if let Some((adj, h)) = p.scroll_handler {
+                adj.disconnect(h);
+            }
             if let Some(id) = p.timer.borrow_mut().take() {
                 id.remove();
             }
@@ -1054,7 +1407,8 @@ impl Tab {
         view.add_css_class("liitu-preview");
         crate::markdown::setup_tags(&view.buffer());
         let (s, e) = self.buffer.bounds();
-        crate::markdown::render(&self.buffer.text(&s, &e, false), &view.buffer());
+        let base: Option<PathBuf> = self.path.borrow().as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+        let line_map = Rc::new(RefCell::new(crate::markdown::render(&self.buffer.text(&s, &e, false), &view.buffer(), base.as_deref())));
         let scroller = gtk::ScrolledWindow::builder()
             .child(&view)
             .hexpand(true)
@@ -1066,22 +1420,47 @@ impl Tab {
         self.paned.set_position(if width > 0 { width / 2 } else { 550 });
 
         let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        let (t, pv, sc) = (timer.clone(), view.clone(), scroller.clone());
+        let (t, pv, sc, lm) = (timer.clone(), view.clone(), scroller.clone(), line_map.clone());
         let changed_handler = self.buffer.connect_changed(move |buf| {
             if let Some(id) = t.borrow_mut().take() {
                 id.remove();
             }
-            let (buf, pv, sc, t2) = (buf.clone(), pv.clone(), sc.clone(), t.clone());
+            let (buf, pv, sc, t2, lm, base) = (buf.clone(), pv.clone(), sc.clone(), t.clone(), lm.clone(), base.clone());
             let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
                 t2.borrow_mut().take();
                 let pos = sc.vadjustment().value();
                 let (s, e) = buf.bounds();
-                crate::markdown::render(&buf.text(&s, &e, false), &pv.buffer());
+                *lm.borrow_mut() = crate::markdown::render(&buf.text(&s, &e, false), &pv.buffer(), base.as_deref());
                 let sc2 = sc.clone();
                 glib::idle_add_local_once(move || sc2.vadjustment().set_value(pos));
             });
             *t.borrow_mut() = Some(id);
         });
-        *self.preview.borrow_mut() = Some(Preview { scroller, changed_handler, timer });
+        // Esikatselu vierii editorin mukana: editorin ylin näkyvä rivi → vastaava kohta esikatselussa
+        let scroll_handler = self.view.vadjustment().map(|adj| {
+            let (ev, pv, sc, lm) = (self.view.downgrade(), view.clone(), scroller.clone(), line_map.clone());
+            let h = adj.connect_value_changed(move |a| {
+                let Some(ev) = ev.upgrade() else { return };
+                let (it, top) = ev.line_at_y(a.value() as i32);
+                let (_, h) = ev.line_yrange(&it);
+                let frac = if h > 0 { (a.value() - top as f64) / h as f64 } else { 0.0 };
+                let line = it.line() as f64 + 1.0 + frac.clamp(0.0, 1.0);
+                let pa = sc.vadjustment();
+                let target = if a.value() <= 0.0 {
+                    0.0
+                } else if a.value() + a.page_size() >= a.upper() - 1.0 {
+                    pa.upper() - pa.page_size() // lopussa: esikatselukin loppuun
+                } else {
+                    let Some(off) = crate::markdown::offset_for_line(&lm.borrow(), line) else { return };
+                    let b = pv.buffer();
+                    let (y0, _) = pv.line_yrange(&b.iter_at_offset(off.floor() as i32));
+                    let (y1, _) = pv.line_yrange(&b.iter_at_offset(off.ceil() as i32));
+                    y0 as f64 + (y1 - y0) as f64 * off.fract()
+                };
+                pa.set_value(target);
+            });
+            (adj, h)
+        });
+        *self.preview.borrow_mut() = Some(Preview { scroller, changed_handler, timer, scroll_handler });
     }
 }

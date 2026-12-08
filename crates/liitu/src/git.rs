@@ -20,6 +20,7 @@ pub enum LineStatus {
 
 #[derive(Debug)]
 pub struct Commit {
+    pub hash: String,
     pub author: String,
     pub summary: String,
     pub time: i64,
@@ -82,9 +83,49 @@ impl FileStatus {
     }
 }
 
-/// Commitoimattomat tiedostot (työpuu + index verrattuna HEADiin). Avaimet absoluuttisia.
+/// Vertailukohta (haara, esim. "main"). None = HEAD eli commitoimattomat muutokset.
+static BASE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_base(b: Option<String>) {
+    *BASE.lock().unwrap_or_else(|e| e.into_inner()) = b.filter(|s| !s.is_empty());
+}
+
+pub fn base() -> Option<String> {
+    BASE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Mihin repon tiedostoja verrataan: HEADin ja vertailuhaaran yhteinen esi-isä
+/// (kuten PR:ssä), tai HEAD, jos haaraa ei ole asetettu tai sitä ei löydy tästä reposta.
+fn compare_rev(root: &Path, base: Option<&str>) -> String {
+    if let Some(b) = base {
+        if !b.starts_with('-') {
+            if let Ok(out) = git(root).args(["merge-base", "HEAD", b]).output() {
+                let h = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if out.status.success() && !h.is_empty() {
+                    return h;
+                }
+            }
+        }
+    }
+    "HEAD".into()
+}
+
+/// Haarat vertailukohdan valintaan: paikalliset ja etähaarat.
+pub fn branches(root: &Path) -> Vec<String> {
+    let Ok(out) = git(root).args(["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes"]).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.is_empty() && !l.ends_with("/HEAD") && *l != "origin")
+        .map(String::from)
+        .collect()
+}
+
+/// Muuttuneet tiedostot: commitoimattomat (HEADiin verrattuna) tai, jos vertailuhaara on
+/// asetettu, kaikki muutokset haaran erkanemiskohdasta. Avaimet absoluuttisia.
 pub fn status(root: &Path) -> Result<Vec<(PathBuf, FileStatus)>, String> {
-    status_depth(root, 0)
+    status_depth(root, 0, base().as_deref())
 }
 
 fn is_submodule(path: &Path) -> bool {
@@ -93,11 +134,11 @@ fn is_submodule(path: &Path) -> bool {
 
 /// Alimoduulit avataan: niiden muutetut tiedostot omina riveinään, ja alimoduuli itse
 /// vain, jos sen commit on vaihtunut (pelkkä commitoimaton sisältö ei tee omaa riviä).
-fn status_depth(root: &Path, depth: usize) -> Result<Vec<(PathBuf, FileStatus)>, String> {
+fn status_depth(root: &Path, depth: usize, base: Option<&str>) -> Result<Vec<(PathBuf, FileStatus)>, String> {
     let mut result = Vec::new();
-    for (path, st) in status_flat(root)? {
+    for (path, st) in status_flat(root, base)? {
         if depth < 4 && st != FileStatus::Untracked && is_submodule(&path) {
-            if let Ok(inner) = status_depth(&path, depth + 1) {
+            if let Ok(inner) = status_depth(&path, depth + 1, base) {
                 result.extend(inner);
             }
             if submodule_commit_changed(root, &path) {
@@ -121,7 +162,7 @@ fn submodule_commit_changed(root: &Path, sub: &Path) -> bool {
         .is_ok_and(|s| s.code() == Some(1))
 }
 
-fn status_flat(root: &Path) -> Result<Vec<(PathBuf, FileStatus)>, String> {
+fn status_flat(root: &Path, base: Option<&str>) -> Result<Vec<(PathBuf, FileStatus)>, String> {
     let out = git(root)
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
         .output()
@@ -129,7 +170,33 @@ fn status_flat(root: &Path) -> Result<Vec<(PathBuf, FileStatus)>, String> {
     if !out.status.success() {
         return Err(crate::tr!("git status epäonnistui", "git status failed"));
     }
-    Ok(parse_status(root, &String::from_utf8_lossy(&out.stdout)))
+    let porcelain = parse_status(root, &String::from_utf8_lossy(&out.stdout));
+    let rev = compare_rev(root, base);
+    if rev == "HEAD" {
+        return Ok(porcelain);
+    }
+    // Vertailuhaara: työpuu vs. erkanemiskohta, lisäksi seuraamattomat ja konfliktit
+    let out = git(root).args(["diff", "--name-status", "-z", "--no-renames", &rev, "--"]).output().map_err(|e| e.to_string())?;
+    let mut result: Vec<(PathBuf, FileStatus)> = porcelain
+        .into_iter()
+        .filter(|(_, st)| matches!(st, FileStatus::Untracked | FileStatus::Conflict))
+        .collect();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut it = text.split('\0');
+    while let (Some(code), Some(path)) = (it.next(), it.next()) {
+        let st = match code.as_bytes().first() {
+            Some(b'A') => FileStatus::Added,
+            Some(b'D') => FileStatus::Deleted,
+            Some(_) => FileStatus::Modified,
+            None => continue,
+        };
+        let p = root.join(path);
+        if !result.iter().any(|(q, _)| q == &p) {
+            result.push((p, st));
+        }
+    }
+    result.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(result)
 }
 
 pub fn parse_status(root: &Path, s: &str) -> Vec<(PathBuf, FileStatus)> {
@@ -161,8 +228,9 @@ pub fn parse_status(root: &Path, s: &str) -> Vec<(PathBuf, FileStatus)> {
 /// Unified diff HEADiin verrattuna. Uudelle (seuraamattomalle) tiedostolle koko sisältö lisäyksenä.
 pub fn diff_text(root: &Path, path: &Path) -> Result<String, String> {
     let rel = rel(root, path).ok_or(crate::tr!("ei repon sisällä", "not inside the repository"))?;
+    let rev = compare_rev(root, base().as_deref());
     let out = git(root)
-        .args(["diff", "--no-color", "--no-ext-diff", "--submodule=log", "HEAD", "--"])
+        .args(["diff", "--no-color", "--no-ext-diff", "--submodule=log", &rev, "--"])
         .arg(&rel)
         .output()
         .map_err(|e| e.to_string())?;
@@ -309,8 +377,14 @@ fn git(root: &Path) -> Command {
 
 /// Tiedoston sisältö HEADissa. `Ok(None)` = tiedosto ei ole HEADissa (uusi).
 pub fn head_content(root: &Path, path: &Path) -> Result<Option<String>, String> {
+    base_content(root, path, base().as_deref())
+}
+
+/// Tiedoston sisältö vertailukohdassa (HEAD tai vertailuhaaran erkanemiskohta).
+fn base_content(root: &Path, path: &Path, base: Option<&str>) -> Result<Option<String>, String> {
     let rel = rel(root, path).ok_or(crate::tr!("ei repon sisällä", "not inside the repository"))?;
-    let out = git(root).arg("show").arg(format!("HEAD:./{rel}")).output().map_err(|e| e.to_string())?;
+    let rev = compare_rev(root, base);
+    let out = git(root).arg("show").arg(format!("{rev}:./{rel}")).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
     } else {
@@ -381,7 +455,7 @@ pub fn parse_porcelain(s: &str) -> Blame {
             .entry(sha.clone())
             .or_insert_with(|| {
                 let (author, summary, time) = commits.get(&sha).cloned().unwrap_or_default();
-                Arc::new(Commit { author, summary, time })
+                Arc::new(Commit { hash: sha.clone(), author, summary, time })
             })
             .clone();
         blame[line - 1] = Some(c);
@@ -475,6 +549,53 @@ mod tests {
             }
             assert_eq!(lines.concat(), head, "head={head:?} cur={cur:?}");
         }
+    }
+
+    #[test]
+    fn compares_with_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .arg("-C").arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "a\n").unwrap();
+        std::fs::write(d.join("b.txt"), "b\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "alku"]);
+        run(&["checkout", "-qb", "feature"]);
+        std::fs::write(d.join("b.txt"), "b muutettu haarassa\n").unwrap();
+        std::fs::write(d.join("uusi.txt"), "uusi\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "haara"]);
+        std::fs::write(d.join("a.txt"), "a commitoimaton\n").unwrap();
+        // HEADiin verrattuna vain commitoimaton a.txt
+        let head = status_depth(d, 0, None).unwrap();
+        assert_eq!(head, vec![(d.join("a.txt"), FileStatus::Modified)]);
+        // main-haaraan verrattuna myös haaran commitit
+        let vs_main = status_depth(d, 0, Some("main")).unwrap();
+        assert_eq!(
+            vs_main,
+            vec![
+                (d.join("a.txt"), FileStatus::Modified),
+                (d.join("b.txt"), FileStatus::Modified),
+                (d.join("uusi.txt"), FileStatus::Added),
+            ]
+        );
+        assert_eq!(base_content(d, &d.join("b.txt"), Some("main")).unwrap().as_deref(), Some("b\n"));
+        assert_eq!(base_content(d, &d.join("b.txt"), None).unwrap().as_deref(), Some("b muutettu haarassa\n"));
+        assert_eq!(base_content(d, &d.join("uusi.txt"), Some("main")).unwrap(), None);
+        // Tuntematon haara → HEAD
+        assert_eq!(status_depth(d, 0, Some("eiole")).unwrap(), head);
+        assert!(branches(d).contains(&"main".to_string()));
     }
 
     #[test]

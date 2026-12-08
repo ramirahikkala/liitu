@@ -21,8 +21,8 @@ for chalk).
 
   ![Change popover](docs/changes.png)
 
-- **Blame**: each line shows the author, age and commit title in a dim font. Ctrl+Alt+B
-  cycles between the current line, all lines and off.
+- **Blame**: each line shows the author, age and commit title in a dim font. Click it to
+  open that commit. Ctrl+Alt+B cycles between the current line, all lines and off.
 - **Changed files**: a CHANGES list in the sidebar, M/U/A/D badges in the file tree and
   a yellow tab title when the file has uncommitted edits. Ctrl+Alt+D toggles between the
   file and its diff.
@@ -30,6 +30,10 @@ for chalk).
   compared with the submodule's own HEAD. If a submodule has commits that the parent
   project doesn't point to yet, it gets an `S` row; clicking it lists those commits.
   Quick open and search in project include submodule files.
+- **Compare with a branch**: click the branch in the status bar (or Menu → Compare with
+  branch…) and pick e.g. `main`. Change markers, the CHANGES list and diffs then show
+  everything since the branch point, like a pull request. Pick HEAD to go back to
+  uncommitted changes.
 - **History graph**: commits from all branches with lanes, merges, branch and tag labels.
   Click a commit to see its contents.
 - **Pull requests**: open PRs from GitHub (`gh`) or Azure DevOps (`az repos`), detected
@@ -51,10 +55,20 @@ for chalk).
 - **Search in project (Ctrl+Shift+F)**: plain-text search across all files with
   `git grep` (or `rg`/`grep` outside git). A lowercase query ignores case, and the current
   selection becomes the query.
+- **Replace**: Ctrl+H in the file (match case, whole words and regex with `\1` groups);
+  Ctrl+Shift+H across the project. Project-wide replace writes the files on disk and skips
+  files that have unsaved changes in a tab; open tabs reload by themselves.
 
   ![Search in project](docs/search.png)
 
 ### Editing
+
+- **Files changed outside liitu** (an AI agent, `git checkout`, another editor) reload
+  automatically, keeping the cursor and scroll position. If you have unsaved changes too,
+  a bar asks which version to keep, and saving never silently overwrites the other change.
+- **Session restore**: reopening a folder brings back its tabs and cursor positions.
+  Unsaved changes are backed up every few seconds to `~/.local/state/liitu/backup`, so a
+  crash or power cut doesn't lose them; they come back as modified tabs.
 
 - **Preview tabs** like VS Code: a single click in the tree, the changes list, the
   history or quick open reuses one italic preview tab, so tabs don't pile up. Editing the
@@ -62,15 +76,23 @@ for chalk).
 - **Keyboard navigation** in the file tree, the changes list and history: arrow keys move and preview the
   selected file or commit while focus stays in the list, Right/Left expand and collapse
   folders, Enter opens for good. Ctrl+Shift+E focuses the file tree.
+- **File tree**: follows the active tab; right-click for new file, new folder, rename,
+  move to trash and copy path.
+- **Word wrap** (Alt+Z) is on by default for Markdown and plain text. **Zoom** with
+  Ctrl+plus / Ctrl+minus / Ctrl+0.
+- **Images** (PNG, JPEG, GIF, SVG, WebP…) open in a tab, scaled to fit.
 - **Tab menu** (right-click): close, close others, close to the right, close saved,
   close all, copy path. A middle click closes the tab.
 - **Minimap** on the right with the whole file in miniature.
-- **Markdown preview** (Ctrl+Shift+V), rendered natively next to the editor. HTML preview
-  opens in its own window and reloads on save.
+- **Markdown preview** (Ctrl+Shift+V), rendered natively next to the editor, with local
+  images; it scrolls along with the editor. HTML preview opens in its own window and
+  reloads on save.
 
   ![Markdown preview](docs/markdown.png)
 
 - **Two themes**: *Liitutaulu* (dark chalkboard, the default) and *Paperi* (light paper).
+  With `theme = "auto"` liitu follows the desktop's dark/light setting, also when it
+  changes.
 
   ![Light theme](docs/light.png)
 
@@ -126,7 +148,10 @@ the one you run it on, so the glibc and GTK versions match.
 | Ctrl+N / Ctrl+Shift+O | new tab / open folder |
 | Ctrl+S / Ctrl+Shift+S | save / save as |
 | Ctrl+W | close tab |
-| Ctrl+F | find in file |
+| Ctrl+F / Ctrl+H | find / replace in file |
+| Ctrl+Shift+H | replace in project files |
+| Alt+Z | word wrap on / off |
+| Ctrl+plus / Ctrl+minus / Ctrl+0 | zoom in / out / reset |
 | Ctrl+Shift+V | markdown / HTML preview |
 | Ctrl+B | show / hide the sidebar |
 | Ctrl+Shift+E | focus the file tree (arrows move, Enter opens) |
@@ -242,7 +267,8 @@ crates/liitu/src/
   prs.rs        pull requests (gh / az)
   git.rs        git status, blame, diff, log
   markdown.rs   native markdown preview (pulldown-cmark → GtkTextView)
-  ui/           GTK: app, window, tabs, sidebar, history, quick open, theme
+  ui/           GTK: app, window, tabs, sidebar, history, quick open, theme,
+                session restore and backups
 crates/liitu-html/  HTML preview as its own process (WebKitGTK),
                     so liitu itself doesn't link WebKit
 ```
@@ -264,12 +290,11 @@ cargo test
 
 ## Known limitations
 
-- No replace and no detection of changes made outside the editor yet.
-- Git state refreshes on open, on save, when the window gets focus and every 5 seconds,
-  not on file system events.
-- The markdown preview doesn't show images or scroll with the editor.
-- The theme is chosen at startup; GTK 4.14 doesn't follow the desktop's dark mode by
-  itself.
+- The changes list and file tree badges refresh on open, on save, when the window gets
+  focus and every 5 seconds, not on file system events (open files reload immediately).
+- Project-wide replace can't be undone with Ctrl+Z (it writes files on disk); use git.
+- Remote images in Markdown (`https://…`) aren't downloaded.
+- `theme = "auto"` needs the desktop portal (`xdg-desktop-portal`), which Ubuntu has.
 - Between the containment check and reading a file there is a small time window (TOCTOU)
   in which a container could swap the path for a symlink. Saving re-checks the path; a
   complete fix needs `openat2(RESOLVE_BENEATH)`-based file access.

@@ -87,7 +87,7 @@ mod view_imp {
     }
 
     impl LiituView {
-        fn label_for(&self, blame: &git::Blame, idx: usize, mode: BlameMode) -> Option<String> {
+        pub(super) fn label_for(&self, blame: &git::Blame, idx: usize, mode: BlameMode) -> Option<String> {
             match blame.get(idx)? {
                 Some(c) => {
                     if mode == BlameMode::All && idx > 0 {
@@ -185,6 +185,40 @@ impl LiituView {
     pub fn set_blame_color(&self, c: gtk::gdk::RGBA) {
         *self.imp().color.borrow_mut() = c;
     }
+
+    /// Osuuko piste (näkymän koordinaateissa) blame-tekstiin? Palauttaa rivin commitin.
+    pub fn blame_hit(&self, x: f64, y: f64) -> Option<std::sync::Arc<git::Commit>> {
+        use gtk::prelude::*;
+        let imp = self.imp();
+        let mode = imp.mode.get();
+        if mode == BlameMode::Off {
+            return None;
+        }
+        let (bx, by) = self.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let (it, _) = self.line_at_y(by);
+        let line = it.line();
+        let buf = self.buffer();
+        if mode == BlameMode::Line && (buf.has_selection() || buf.iter_at_mark(&buf.get_insert()).line() != line) {
+            return None;
+        }
+        let blame = imp.blame.borrow();
+        let blame = blame.as_ref()?;
+        let text = imp.label_for(blame, line as usize, mode)?;
+        let commit = blame.get(line as usize)?.clone()?;
+        let mut end = buf.iter_at_line(line)?;
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        let loc = self.iter_location(&end);
+        let layout = self.create_pango_layout(Some(&text));
+        let attrs = gtk::pango::AttrList::new();
+        attrs.insert(gtk::pango::AttrFloat::new_scale(0.88));
+        attrs.insert(gtk::pango::AttrInt::new_style(gtk::pango::Style::Italic));
+        layout.set_attributes(Some(&attrs));
+        let (w, _) = layout.pixel_size();
+        let x0 = loc.x() + 36;
+        (bx >= x0 && bx <= x0 + w).then_some(commit)
+    }
 }
 
 mod diff_imp {
@@ -281,6 +315,11 @@ impl DiffRenderer {
 
     pub fn connect_activate_line(&self, f: impl Fn(u32, gtk::gdk::Rectangle) + 'static) {
         *self.imp().on_activate.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_colors(&self, colors: [gtk::gdk::RGBA; 3]) {
+        *self.imp().colors.borrow_mut() = colors;
+        gtk::prelude::WidgetExt::queue_draw(self);
     }
 
     pub fn set_status(&self, status: Vec<LineStatus>) {

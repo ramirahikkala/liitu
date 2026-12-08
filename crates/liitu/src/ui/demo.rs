@@ -15,7 +15,14 @@
 //! - `escape` – sulje ponnahdusikkunat
 //! - `shot [NIMI]` – kuva: NIMI.png tai frame-NNNN.png (lisätään frames.txt:hen)
 //! - `hold MS` – edellisen ruudun näyttöaika animaatiossa
+//! - `treeselect N` / `changeselect N` – valitse tiedostopuun / muutoslistan rivi
+//! - `filemenu N` – tiedostopuun valikko riville N
+//! - `base HAARA` – vertaa haaraan (tyhjä = HEAD)
+//! - `blameclick` – klikkaa kursorin rivin blame-tekstiä
 //! - `quit` – lopeta
+//!
+//! Ilman näkyvää ikkunaa (esim. kontissa): `xvfb-run` ja `GDK_BACKEND=x11`.
+//! `LIITU_DEMO_SESSION=1` ottaa istunnon palautuksen käyttöön myös demossa.
 //!
 //! frames.txt: "tiedosto viive_sadasosina" per rivi → ImageMagickille.
 
@@ -84,7 +91,15 @@ pub fn run(app: Rc<App>, win: Rc<Win>, script: String, out: PathBuf) {
                         Some((p, l)) if l.parse::<u32>().is_ok() => (p, l.parse().ok()),
                         _ => (arg, None),
                     };
-                    app.open_path(PathBuf::from(p), l, None, None).ok();
+                    // Suoraan ikkunaan: app.open_path kutsuu present():ia, joka pysäyttää
+                    // piirron (ja kuvakaappaukset) ilman aktivointitunnistetta
+                    let _ = &app;
+                    if let Ok(t) = win.open_preview(PathBuf::from(p)) {
+                        t.set_preview(false);
+                        if let Some(l) = l {
+                            t.goto(l, None);
+                        }
+                    }
                     glib::timeout_future(Duration::from_millis(400)).await;
                 }
                 "goto" | "scroll" => {
@@ -101,7 +116,13 @@ pub fn run(app: Rc<App>, win: Rc<Win>, script: String, out: PathBuf) {
                     } else {
                         format!("{arg}.png")
                     };
-                    shot(&win, &out.join(&name));
+                    // Juuri avatun välilehden ensimmäinen piirto voi viipyä: yritetään uudelleen
+                    for _ in 0..20 {
+                        if super::screenshot(&win.window, &out.join(&name)).is_ok() {
+                            break;
+                        }
+                        glib::timeout_future(Duration::from_millis(150)).await;
+                    }
                     if arg.is_empty() {
                         frames.push((name, 8));
                     }
@@ -111,10 +132,43 @@ pub fn run(app: Rc<App>, win: Rc<Win>, script: String, out: PathBuf) {
                         f.1 = arg.parse::<u32>().unwrap_or(1000) / 10;
                     }
                 }
+                "base" => {
+                    win.set_compare_base((!arg.is_empty()).then(|| arg.to_string()));
+                    glib::timeout_future(Duration::from_millis(800)).await;
+                }
+                "action-popover" => {
+                    WidgetExt::activate_action(&win.window, arg, None).ok();
+                    glib::timeout_future(Duration::from_millis(400)).await;
+                }
                 "changeselect" => {
                     win.change_select(arg.parse().unwrap_or(0));
                     glib::timeout_future(Duration::from_millis(500)).await;
                     eprintln!("liitu demo: fokus {}", win.focus_name());
+                }
+                "filemenu" => {
+                    win.tree_file_menu(arg.parse().unwrap_or(0));
+                    glib::timeout_future(Duration::from_millis(400)).await;
+                }
+                "blameclick" => {
+                    // Klikkaus kursorin rivin blame-tekstiin (osumalaskenta kuten hiirellä)
+                    if let Some(t) = win.current_tab() {
+                        let mut end = t.buffer.iter_at_mark(&t.buffer.get_insert());
+                        if !end.ends_line() {
+                            end.forward_to_line_end();
+                        }
+                        let loc = t.view.iter_location(&end);
+                        let (x, y) = t.view.buffer_to_window_coords(gtk::TextWindowType::Widget, loc.x() + 60, loc.y() + loc.height() / 2);
+                        match t.view.blame_hit(x as f64, y as f64) {
+                            Some(c) => {
+                                let repo = crate::git::repo_root(t.path.borrow().as_deref().unwrap_or(std::path::Path::new("/")));
+                                if let (Some(f), Some(r)) = (&*t.on_blame_click.borrow(), repo) {
+                                    f(r, c.hash.clone(), c.summary.clone());
+                                }
+                            }
+                            None => eprintln!("liitu demo: blame ei osunut"),
+                        }
+                    }
+                    glib::timeout_future(Duration::from_millis(800)).await;
                 }
                 "treeselect" => {
                     win.tree_select(arg.parse().unwrap_or(0));
